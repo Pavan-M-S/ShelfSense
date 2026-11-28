@@ -26,6 +26,7 @@
   - [1. RC522 RFID Reader (SPI / VSPI)](#1-rc522-rfid-reader-spi--vspi)
   - [2. 16x2 Character LCD (I2C Backpack)](#2-16x2-character-lcd-i2c-backpack)
   - [3. Status Indicators (Buzzer & Dual LEDs)](#3-status-indicators-buzzer--dual-leds)
+  - [4. WS2812B Addressable LED Strip (60 LEDs)](#4-ws2812b-addressable-led-strip-60-leds)
   - [ESP32 Hardware Safety Guidelines](#esp32-hardware-safety-guidelines)
 - [Operational Behavior & Guidance Choreography](#operational-behavior--guidance-choreography)
 - [Cloud & Database Configuration](#cloud--database-configuration)
@@ -54,10 +55,16 @@
   - **Core 0 (Background Cloud Worker - Priority 1 LOW PRIORITY)**: Runs an asynchronous worker task managing Wi-Fi connectivity, NTP time synchronization, Firebase email/password authentication, periodic 60-second roster diff checks, and non-blocking transaction dispatching. Operates strictly as a **low-priority background worker** with extended 30-second server response timeouts and automatic SSL socket clearing to withstand mobile hotspot latency.
 - **Strict Separation of Concerns (Zero Cloud on LCD)**:
   - The 16x2 LCD is strictly reserved for physical user guidance. Wi-Fi connection states, NTP handshakes, and cloud sync payloads are isolated entirely to the USB Serial Monitor (115200 baud).
-- **Offline-First Roster & Book Catalog Caching**:
-  - The student roster and library book catalog are synchronized from Google Cloud Firestore (`student_names` and `book_names` collections) and cached in ESP32 Non-Volatile Storage (NVS / Preferences under `"students"` and `"books"` namespaces).
+- **Offline-First Roster & Book Catalog Caching (Hot NVS Reload)**:
+  - The student roster and library book catalog are synchronized from Google Cloud Firestore (`student_names` and `book_names` collections, with full `nextPageToken` pagination) and cached in ESP32 Non-Volatile Storage (NVS / Preferences under `"students"` and `"books"` namespaces), protected by a FreeRTOS `nvsMutex` across Core 0 and Core 1.
   - Validates card and book active status locally. Suspended cards or unavailable books (`active: false`) are immediately handled on-device.
-  - Automatically compares local ROM against Firestore every 60 seconds (when idle). If differences are detected in student roster or book catalog, it updates ROM and executes a graceful 3-second countdown restart (`"Data Updated! / Restarting in 3.."`).
+  - Automatically compares local ROM against Firestore periodically when idle and hot-reloads diffs into NVS without rebooting the ESP32.
+- **WS2812B Shelf Zone LED Guidance**:
+  - Drives a 60-LED WS2812B strip on `GPIO 13` divided into four 15-LED shelf/rack zones (`0–14`, `15–29`, `30–44`, `45–59`) with brightness capped at `60/255` for breadboard/MB102 safety and `testled` calibration diagnostics. *(Lever micro limit switches are temporarily removed while testing the LED strip.)*
+- **WPA2-Protected Wi-Fi Captive Portal (`ShelfSense-Setup`)**:
+  - Automatically launches a password-protected SoftAP provisioning portal if Wi-Fi fails or via the `portal` / `clrwifi` CLI commands, featuring a 100% offline mobile-first UI, signal badges, SSID validation, and NVS credential persistence (`"wifi_cred"`).
+- **LCD Backlight Auto-Dim (5-Minute Inactivity)**:
+  - Automatically turns off the 16x2 LCD backlight after 5 minutes (`300000 ms`) of inactivity in `WAITING_FOR_STUDENT` and wakes it immediately on card tap without dropping the read.
 - **Persistent Offline Log Buffering**:
   - Transactions are dispatched to a FreeRTOS background queue. If Wi-Fi is lost or Firestore is temporarily unreachable, up to 20 transaction events are buffered in persistent ROM (`"off_logs"` namespace) and automatically flushed upon reconnection.
 - **Accurate NTP Timestamping**:
@@ -112,15 +119,13 @@ stateDiagram-v2
     UnrecognizedAlarm1 --> WaitingForBook: LCD: "Unrecognized ID / Unknown Book Tag" (2s Siren, Session Maintained)
     SessionTimeout --> WaitingForStudent: LCD: "Session Expired / Please Try Again" (2 Beeps + Red LED + Log SESSION_TIMEOUT)
 
-    BookFound --> AnimatedGuidance: Beep + Green Pulse | Queue BOOK_PROCESSED to Firestore
+    BookFound --> ShelfGuidance: Beep + Green Pulse | Queue BOOK_PROCESSED to Firestore
 
-    state "Animated Shelf Guidance & Return Sequence" as AnimatedGuidance {
-        [*] --> TitleScroll: Adaptive Scroll Title (Line 1) + Green LED Rhythm
-        TitleScroll --> RevealShelf: 4 chars before end: Reveal "Shelf:X  Rack:Y" (Line 2) + Audio Chime
-        RevealShelf --> HoldPhase1: Hold view 4s with Solid Green LED ON
-        HoldPhase1 --> HoldPhase2: Move Shelf & Rack to Line 1; Line 2 scrolls "Please place it in given shelf" (4s)
-        HoldPhase2 --> WarningPhase: LCD: "Session Ending.." + 3 Warning Beeps & Green LED Flashes (3s)
-        WarningPhase --> PostRoundTrigger: Green LED OFF
+    state "Shelf Guidance & LED Zone Highlight" as ShelfGuidance {
+        [*] --> HighlightZone: Light Target WS2812B Zone Green + Green LED ON
+        HighlightZone --> LCDScroll: Scroll Book Title & Show "Shelf:X  Rack:Y"
+        LCDScroll --> HoldView: Hold Guidance & Green LED Zone (8s)
+        HoldView --> PostRoundTrigger: Clear LED Strip & Green LED OFF
     }
 
     PostRoundTrigger --> WaitingForStudent: Auto-Reset & Trigger Immediate Background Cloud Sync
@@ -163,6 +168,7 @@ ShelfSense provides a non-blocking interactive command-line interface directly o
 | Command | Action & Behavior |
 | :--- | :--- |
 | `all` | **ESP32 Task Manager**: Full diagnostic task manager dump showing hardware & chip architecture, Core 0 and Core 1 dual-core workload assignments, live FreeRTOS task status table (`uxTaskGetSystemState`), RAM internal memory utilization (heap, watermark, max block), and persistent ROM data (`students`, `books`, `off_logs`). |
+| `testled` | **LED Strip Color Test**: Executes a calibrated 60-LED WS2812B color test (75%-calibrated Red, Green, Blue, and White) at `LED_STRIP_BRIGHTNESS = 60`. |
 
 ### 1. Combined (Global) Commands
 | Command | Action & Behavior |
@@ -187,6 +193,13 @@ ShelfSense provides a non-blocking interactive command-line interface directly o
 | `uptb` | **Force Book Sync**: Triggers an immediate on-demand synchronization of the Firestore `book_names` collection to ROM. |
 | `clrb` | **Clear Book ROM**: Erases the book catalog cache (`"books"` namespace) from persistent ROM. Student roster and offline logs remain intact. |
 | `clruptb`| **Fresh Sync Books**: Clears the book cache and immediately downloads a fresh book catalog from `book_names` in Firestore without reboot. |
+
+### 4. Wi-Fi & Captive Portal Commands
+| Command | Action & Behavior |
+| :--- | :--- |
+| `wifi` | **Inspect Wi-Fi Status**: Displays current Wi-Fi mode, SSID, IP address, RSSI, and provisioned credentials status in `"wifi_cred"` NVS. |
+| `portal` | **Launch Captive Portal**: Starts the WPA2-protected `ShelfSense-Setup` SoftAP captive portal on `http://192.168.4.1` for Wi-Fi provisioning. |
+| `clrwifi` | **Erase Saved Wi-Fi**: Clears provisioned Wi-Fi credentials from `"wifi_cred"` NVS and launches the `ShelfSense-Setup` captive portal. |
 
 ---
 
@@ -322,6 +335,14 @@ Whenever any command (`all`, `rom`, `clr`, `upt`, `clrupt`, etc.) is received in
 | **Green Status LED** | Anode (+) [Long leg] | `GPIO 25` | Configurable (`GREEN_LED_PIN`), connect via 220Ω resistor |
 | | Cathode (-) [Short leg] | `GND` | Common ground |
 
+### 4. WS2812B Addressable LED Strip (60 LEDs)
+
+| Strip Pin | Connection | ESP32 / Power | Notes |
+| :--- | :--- | :--- | :--- |
+| **DIN (Data)** | Data Input | `GPIO 13` | Configurable (`LED_STRIP_PIN`), 4 zones of 15 LEDs (`0–14`, `15–29`, `30–44`, `45–59`) |
+| **5V (VCC)** | Power Rail | External `5V` / MB102 | Brightness capped at `60/255` (`LED_STRIP_BRIGHTNESS`) |
+| **GND** | Ground | `GND` | Must share a common ground with ESP32 |
+
 ### ESP32 Hardware Safety Guidelines
 
 > [!WARNING]
@@ -339,16 +360,13 @@ Whenever any command (`all`, `rom`, `clr`, `upt`, `clrupt`, etc.) is received in
 | **Student Authenticated** | `Hi <Student Name>` (scrolling)<br>`Tap Book Tag...` | 1 short beep (100ms) | Green LED pulse | Dynamic scroll + 2.5s |
 | **Card Suspended** | `Card Suspended`<br>`Contact Admin` | 2 warning beeps (150ms) | Red LED flashes | 2.5s pause before reset |
 | **REST Mode / Empty ROM** | `ROM Empty`<br>`System Rest Mode` | 2 warning beeps (150ms) | Red LED flashes | 3.0s pause before reset |
-| **Book Tag Identified** | Line 1: Book Title (adaptive scroll)<br>Line 2: Blank initially | 1 confirmation beep (150ms) | Green LED blinks (2 ON, 1 OFF) | Dynamic title length |
-| **Shelf/Rack Pre-Reveal** | Line 1: Continuing title scroll<br>Line 2: `Shelf:X  Rack:Y` | 1 single chime (100ms) | Green LED continues | Exactly 4 chars before end |
-| **Guidance Hold (Phase 1)** | Line 1: Book Title (first 16 chars)<br>Line 2: `Shelf:X  Rack:Y` | Silent | Green LED solid ON | 4.0 seconds |
-| **Placement Prompt (Phase 2)**| Line 1: `Shelf:X  Rack:Y`<br>Line 2: `Please place it in given shelf` | Silent | Green LED solid ON | 4.0 seconds (280ms scroll) |
-| **Session Ending Warning** | Line 1: `Shelf:X  Rack:Y`<br>Line 2: `Session Ending..` | 3 medium beeps (500ms ON / 500ms OFF) | Green LED flashes synchronously | 3.0 seconds |
+| **Book Tag Identified** | Line 1: Book Title (scrolling once)<br>Line 2: `Shelf:X  Rack:Y` | 1 confirmation beep (150ms) | Green LED ON + Target WS2812B Shelf Zone lit Green | Dynamic title scroll + 8.0s hold |
 | **Out-of-Order Scan** | `Please Tap Your`<br>`Student ID First` | 2 warning pulses (180ms ON / 120ms OFF) | Red LED flashes synchronously | 1.5s pause |
 | **Emergency Alarm** | `Unrecognized ID`<br>`Access Denied!` / `Unknown Book Tag` | Rapid 10-pulse siren (100ms ON / 100ms OFF) | Red LED rapid strobe | 2.0s alarm + 1.0s read time |
 | **Inactivity Timeout** | `Session Expired`<br>`Please Try Again` | 2 short beeps (150ms ON / 150ms OFF) | Red LED flashes synchronously | Triggered after 18s inactivity |
 | **Step 2 Retry (Renew)** | `Tap Your Book...` | Feedback matching scan result | Corresponding LED | Renews 18s countdown (`+18s`) |
-| **Data Updated Restart** | `Data Updated!`<br>`Restarting in X.` | Silent | All LEDs OFF | 3-second countdown $\rightarrow$ reboot |
+| **Cloud Diff Sync** | Uninterrupted (Zero LCD disruption) | Silent | Unchanged | Hot-reloaded in NVS (no reboot) |
+| **LCD Idle Sleep** | Backlight OFF | Silent | Unchanged | After 5 min idle in `WAITING_FOR_STUDENT`; wakes on tap |
 
 ---
 
@@ -425,6 +443,14 @@ const Book registeredBooks[] = {
 
 ShelfSense is built with [PlatformIO](https://platformio.org/). Because the firmware incorporates FreeRTOS, BearSSL HTTPS, Firebase, SPI, and I2C, custom partition configurations and expanded task stacks are enforced:
 
+### Credentials Setup (`include/secrets.h`)
+
+Before compiling, copy the template header and enter your Wi-Fi and Firebase credentials (`include/secrets.h` is gitignored):
+
+```bash
+cp include/secrets.example.h include/secrets.h
+```
+
 ### PlatformIO Configuration ([`platformio.ini`](platformio.ini))
 
 ```ini
@@ -435,9 +461,11 @@ framework = arduino
 monitor_speed = 115200
 board_build.partitions = huge_app.csv
 lib_deps = 
-    marcoschwartz/LiquidCrystal_I2C@^1.1.4
-    miguelbalboa/MFRC522@^1.4.12
-    mobizt/Firebase Arduino Client Library for ESP8266 and ESP32@^4.4.17
+	marcoschwartz/LiquidCrystal_I2C@^1.1.4
+	miguelbalboa/MFRC522@^1.4.12
+	mobizt/Firebase Arduino Client Library for ESP8266 and ESP32@^4.4.17
+	tzapu/WiFiManager@^2.0.17
+	adafruit/Adafruit NeoPixel@^1.15.5
 ```
 
 ### Stack Allocation
@@ -509,7 +537,7 @@ ShelfSense outputs categorized, human-readable serial logs for complete runtime 
 ### 3. Firebase Authentication or SSL Fails
 - **Symptoms**: `Token error` or `SSL connection failed`.
 - **Resolution**:
-  - Check network Wi-Fi credentials in [`src/main.cpp`](src/main.cpp).
+  - Check network Wi-Fi and Firebase credentials in [`include/secrets.h`](include/secrets.h) (or re-provision Wi-Fi via the `portal` / `clrwifi` Serial CLI command).
   - BearSSL requires a valid system clock to verify Google certificates; verify NTP status in the serial log (`[TIME] NTP Clock synchronized`).
 
 ### 4. Card Scan Reads "Card Suspended Contact Admin"
@@ -523,12 +551,15 @@ ShelfSense outputs categorized, human-readable serial logs for complete runtime 
 
 ```text
 ShelfSense/
-├── include/                 # Project headers
+├── include/
+│   ├── secrets.example.h    # Safe credential template for Wi-Fi & Firebase macros
+│   └── secrets.h            # Local Wi-Fi & Firebase credentials (gitignored)
 ├── lib/                     # Custom local libraries
 ├── src/
-│   └── main.cpp             # FreeRTOS dual-core engine, Firestore worker, NVS ROM, FSM & RFID routines
+│   └── main.cpp             # FreeRTOS dual-core engine, Firestore worker, NVS ROM, FSM, RFID & WS2812B LED strip
 ├── test/                    # Unit testing suites
-├── platformio.ini           # PlatformIO configuration (huge_app.csv, Firebase & hardware drivers)
+├── .gitignore               # Ignores .pio, IDE cache & include/secrets.h
+├── platformio.ini           # PlatformIO configuration (huge_app.csv, Firebase, WiFiManager & NeoPixel drivers)
 └── README.md                # System documentation
 ```
 
