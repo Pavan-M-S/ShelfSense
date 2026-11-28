@@ -45,23 +45,13 @@
  *   5V (VCC)   | External 5V / MB102  | No (Power)    | Brightness capped at 60/255 for MB102
  *   GND        | Common GND           | No (Fixed)    | Must share common GND with ESP32
  * 
- * 5. LEVER MICRO LIMIT SWITCHES (3-Pin, Shelf Placement Verification)
- * -----------------------------------------------------------------------------------------
- *   Terminal   | Connection           | Configurable? | Notes
- *  ------------+----------------------+---------------+----------------------------------
- *   COM        | GND                  | No (Fixed)    | Common Ground
- *   NO         | GPIO 32, 33, 14, 12  | YES           | INPUT_PULLUP (LOW = book placed)
- *              |                      |               | GPIO 32 = Primary Shelf 1 / Rack 1
- *   NC         | Not Connected        | -             | Leave unconnected
- * 
- * 6. INTERACTIVE SERIAL MONITOR COMMANDS (115200 Baud)
+ * 5. INTERACTIVE SERIAL MONITOR COMMANDS (115200 Baud)
  * -----------------------------------------------------------------------------------------
  *   Scope    | Command | Action & Behavior
  *  ----------+---------+-------------------------------------------------------------------
  *   System   | all     | ESP32 Task Manager: Displays live FreeRTOS tasks on Core 0 & 1,
  *            |         | RAM heap/stack metrics, ROM NVS namespaces, and system state.
  *            | testled | Runs calibrated 60-LED WS2812B color test (using stripColor).
- *            | switches| Prints live state (PRESSED/OPEN) of all configured limit switches.
  *  ----------+---------+-------------------------------------------------------------------
  *   Combined | rom     | Inspect Persistent ROM: Dumps both students and books, offline logs,
  *   (Both)   |         | free heap RAM, and Wi-Fi link status.
@@ -167,19 +157,13 @@ inline esp_err_t esp_task_wdt_init(uint32_t timeout_sec, bool panic) {
 #define NUM_LEDS              60      // Total LEDs on strip (indices 0-59)
 #define LED_STRIP_BRIGHTNESS  60      // Safe brightness cap (0-255) for MB102 breadboard power supply
 
-// Lever Micro Limit Switches (3-pin: COM -> GND, NO -> GPIO with INPUT_PULLUP, LOW = book placed)
-#define SWITCH_DEBOUNCE_MS    50      // 50ms debounce window for limit switch polling
-const uint8_t LIMIT_SWITCH_PINS[] = { 32, 33, 14, 12 }; // GPIO 32 = primary Shelf 1 / Rack 1 switch
-const size_t NUM_LIMIT_SWITCHES = sizeof(LIMIT_SWITCH_PINS) / sizeof(LIMIT_SWITCH_PINS[0]);
-
 // LCD I2C Configuration
 #define LCD_I2C_ADDR          0x27    // Standard I2C address (0x27 or 0x3F)
 #define LCD_COLUMNS           16      // 16 characters wide
 #define LCD_ROWS              2       // 2 lines high
 
-// Session & Placement Timeout Configuration
+// Session Timeout Configuration
 #define SESSION_TIMEOUT_MS    18000   // 18-second non-blocking inactivity window for book scanning
-#define PLACEMENT_TIMEOUT_MS  20000   // 20-second non-blocking window for physical book placement
 
 // Baud Rate for USB Serial Debugging
 #define SERIAL_BAUD         115200
@@ -269,8 +253,7 @@ void wakeLcdBacklight();
 // Finite State Machine (FSM) States
 enum SystemState {
   WAITING_FOR_STUDENT,   // Ready state: Waiting for student ID card to be scanned
-  WAITING_FOR_BOOK,      // Authenticated state: Waiting for book tag to be scanned
-  WAITING_FOR_PLACEMENT  // Guidance state: Waiting for physical book placement on target shelf/rack
+  WAITING_FOR_BOOK       // Authenticated state: Waiting for book tag to be scanned
 };
 
 // Variable holding the current system state (cross-core shared, marked volatile)
@@ -285,41 +268,22 @@ char activeStudentName[128] = "";
 char activeStudentUID[32]   = "";
 char activeLoginTime[25]    = "";
 
-// Active book placement tracking (used in WAITING_FOR_PLACEMENT)
-char activeBookTitle[128]       = "";
-char activeBookUID[32]          = "";
-uint8_t activeBookShelf         = 0;
-uint8_t activeBookRack          = 0;
-int activeTargetZoneIndex       = -1;
-unsigned long placementStartTime        = 0;
-unsigned long lastPlacementSecondLogged = 0;
-
-// Structure mapping a physical shelf & rack to a WS2812B LED strip zone and limit switch
+// Structure mapping a physical shelf & rack to a WS2812B LED strip zone
 struct ShelfZone {
   uint8_t shelf;        // Shelf number
   uint8_t rack;         // Rack number
   uint16_t startLed;    // Inclusive start LED index (0..59)
   uint16_t endLed;      // Inclusive end LED index (0..59)
-  uint8_t switchPin;    // Limit switch GPIO (COM -> GND, NO -> GPIO, INPUT_PULLUP)
 };
 
 // 4 shelf/rack zones dividing the 60 LEDs into 15-LED segments (0-14, 15-29, 30-44, 45-59)
 const ShelfZone shelfZones[] = {
-  { 1, 1,  0, 14, LIMIT_SWITCH_PINS[0] }, // Zone 0: Shelf 1, Rack 1 (LEDs  0-14, GPIO 32 - primary)
-  { 2, 1, 15, 29, LIMIT_SWITCH_PINS[1] }, // Zone 1: Shelf 2, Rack 1 (LEDs 15-29, GPIO 33)
-  { 3, 1, 30, 44, LIMIT_SWITCH_PINS[2] }, // Zone 2: Shelf 3, Rack 1 (LEDs 30-44, GPIO 14)
-  { 4, 3, 45, 59, LIMIT_SWITCH_PINS[3] }  // Zone 3: Shelf 4, Rack 3 (LEDs 45-59, GPIO 12)
+  { 1, 1,  0, 14 }, // Zone 0: Shelf 1, Rack 1 (LEDs  0-14)
+  { 2, 1, 15, 29 }, // Zone 1: Shelf 2, Rack 1 (LEDs 15-29)
+  { 3, 1, 30, 44 }, // Zone 2: Shelf 3, Rack 1 (LEDs 30-44)
+  { 4, 3, 45, 59 }  // Zone 3: Shelf 4, Rack 3 (LEDs 45-59)
 };
 const size_t NUM_SHELF_ZONES = sizeof(shelfZones) / sizeof(shelfZones[0]);
-
-// Debounce tracking state for each shelf limit switch
-struct SwitchDebounceState {
-  int lastReading;
-  int stableState;
-  unsigned long lastChangeMs;
-  bool pressConsumed; // Prevents repeated alerts while a book rests on the switch
-};
-SwitchDebounceState switchStates[NUM_SHELF_ZONES];
 
 // Structure modeling a registered library book
 struct Book {
@@ -386,7 +350,6 @@ const char* getStateName(SystemState state) {
   switch (state) {
     case WAITING_FOR_STUDENT:   return "WAITING_FOR_STUDENT";
     case WAITING_FOR_BOOK:      return "WAITING_FOR_BOOK";
-    case WAITING_FOR_PLACEMENT: return "WAITING_FOR_PLACEMENT";
     default:                    return "UNKNOWN_STATE";
   }
 }
@@ -607,11 +570,8 @@ uint32_t stripColor(uint8_t r, uint8_t g, uint8_t b);
 void clearLedStrip();
 int findShelfZoneIndex(uint8_t shelf, uint8_t rack);
 void highlightShelfZone(int zoneIndex, uint32_t color, bool clearOthers = true);
-void initPlacementSwitchStates();
-int pollLimitSwitches();
 void displayBookLocationGuidance(const char* title, uint8_t shelf, uint8_t rack);
 void runLedColorTest();
-void printLimitSwitchStates(String& outSummary);
 
 // Maximum number of offline log events buffered in persistent ROM (NVS)
 const uint16_t MAX_OFFLINE_LOGS = 20;
@@ -1321,7 +1281,7 @@ void showMessageWithScroll(const char* line1, const char* line2 = "", int defaul
 }
 
 // =========================================================================================
-// WS2812B LED STRIP & LIMIT SWITCH HELPERS
+// WS2812B LED STRIP HELPERS
 // =========================================================================================
 
 // Red-channel calibration helper: scales Red to 75% so whites and mixed colors look balanced
@@ -1381,44 +1341,6 @@ void highlightShelfZone(int zoneIndex, uint32_t color, bool clearOthers) {
     }
   }
   strip.show();
-}
-
-// Initializes/resets limit switch debounce states when entering WAITING_FOR_PLACEMENT
-void initPlacementSwitchStates() {
-  unsigned long now = millis();
-  for (size_t i = 0; i < NUM_SHELF_ZONES; i++) {
-    int reading = digitalRead(shelfZones[i].switchPin);
-    switchStates[i].lastReading   = reading;
-    switchStates[i].stableState   = reading;
-    switchStates[i].lastChangeMs  = now;
-    // Ignore switches already held LOW at entry so existing books do not misfire
-    switchStates[i].pressConsumed = (reading == LOW);
-  }
-}
-
-// Polls all configured limit switches with 50ms debounce; returns triggered zone index or -1
-int pollLimitSwitches() {
-  unsigned long now = millis();
-  for (size_t i = 0; i < NUM_SHELF_ZONES; i++) {
-    int reading = digitalRead(shelfZones[i].switchPin);
-    if (reading != switchStates[i].lastReading) {
-      switchStates[i].lastChangeMs = now;
-      switchStates[i].lastReading  = reading;
-    }
-
-    if ((now - switchStates[i].lastChangeMs) >= SWITCH_DEBOUNCE_MS) {
-      if (reading != switchStates[i].stableState) {
-        switchStates[i].stableState = reading;
-        if (reading == LOW && !switchStates[i].pressConsumed) {
-          switchStates[i].pressConsumed = true;
-          return (int)i;
-        } else if (reading == HIGH) {
-          switchStates[i].pressConsumed = false;
-        }
-      }
-    }
-  }
-  return -1;
 }
 
 // Displays book title + "Shelf:X  Rack:Y" on the 16x2 LCD (scrolls long titles once)
@@ -1491,43 +1413,8 @@ void runLedColorTest() {
     delay(450);
   }
 
-  if (currentState == WAITING_FOR_PLACEMENT && activeTargetZoneIndex >= 0) {
-    highlightShelfZone(activeTargetZoneIndex, stripColor(0, 255, 0), true);
-    Serial.println(F("[TEST-LED] Test complete. Restored active target zone Green."));
-  } else {
-    clearLedStrip();
-    Serial.println(F("[TEST-LED] Test complete. LED strip cleared."));
-  }
-  Serial.println(F("---------------------------------------------------"));
-}
-
-// Prints live PRESSED / OPEN state of all configured shelf limit switches
-void printLimitSwitchStates(String& outSummary) {
-  Serial.println(F("---------------------------------------------------"));
-  Serial.println(F("[SWITCHES] Live Lever Micro Limit Switch States (INPUT_PULLUP, LOW = PRESSED):"));
-  outSummary = "[SWITCHES] ";
-  for (size_t i = 0; i < NUM_SHELF_ZONES; i++) {
-    int val = digitalRead(shelfZones[i].switchPin);
-    const char* stateLabel = (val == LOW) ? "PRESSED" : "OPEN";
-
-    Serial.print(F("           Zone "));
-    Serial.print(i + 1);
-    Serial.print(F(" | Shelf "));
-    Serial.print(shelfZones[i].shelf);
-    Serial.print(F(", Rack "));
-    Serial.print(shelfZones[i].rack);
-    Serial.print(F(" | LEDs "));
-    Serial.print(shelfZones[i].startLed);
-    Serial.print(F("-"));
-    Serial.print(shelfZones[i].endLed);
-    Serial.print(F(" | GPIO "));
-    Serial.print(shelfZones[i].switchPin);
-    Serial.print(F(" : "));
-    Serial.println(stateLabel);
-
-    if (i > 0) outSummary += " | ";
-    outSummary += "Z" + String(i + 1) + "(S" + String(shelfZones[i].shelf) + "R" + String(shelfZones[i].rack) + ",GPIO" + String(shelfZones[i].switchPin) + ")=" + String(stateLabel);
-  }
+  clearLedStrip();
+  Serial.println(F("[TEST-LED] Test complete. LED strip cleared."));
   Serial.println(F("---------------------------------------------------"));
 }
 
@@ -2412,18 +2299,11 @@ void resetSystem() {
   currentState = WAITING_FOR_STUDENT;
   sessionStartTime = 0; // Reset session inactivity timer
   lastSessionSecondLogged = 0;
-  placementStartTime = 0; // Reset placement timer
-  lastPlacementSecondLogged = 0;
 
-  // Clear active authenticated student & pending book placement credentials
+  // Clear active authenticated student credentials
   activeStudentName[0] = '\0';
   activeStudentUID[0]  = '\0';
   activeLoginTime[0]   = '\0';
-  activeBookTitle[0]   = '\0';
-  activeBookUID[0]     = '\0';
-  activeBookShelf      = 0;
-  activeBookRack       = 0;
-  activeTargetZoneIndex = -1;
 
   // Ensure indicator LEDs and WS2812B LED strip are OFF in standby
   digitalWrite(RED_LED_PIN, LOW);
@@ -3087,15 +2967,8 @@ void clearActiveSessionStateOnly() {
   activeStudentName[0] = '\0';
   activeStudentUID[0]  = '\0';
   activeLoginTime[0]   = '\0';
-  activeBookTitle[0]   = '\0';
-  activeBookUID[0]     = '\0';
-  activeBookShelf      = 0;
-  activeBookRack       = 0;
-  activeTargetZoneIndex = -1;
   sessionStartTime     = 0;
   lastSessionSecondLogged = 0;
-  placementStartTime   = 0;
-  lastPlacementSecondLogged = 0;
   currentState         = WAITING_FOR_STUDENT;
   digitalWrite(RED_LED_PIN, LOW);
   digitalWrite(GREEN_LED_PIN, LOW);
@@ -3482,7 +3355,7 @@ void dumpTaskManagerAll() {
   Serial.println(F("        - Dedicated Task    : 'loopTask' (Pinned to Core 1, Priority 3 - TOP REAL-TIME PRIORITY)"));
   Serial.println(F("        - RFID Sensing      : RC522 SPI high-frequency polling loop (Zero Latency)"));
   Serial.println(F("        - Display Actuation : LiquidCrystal I2C 16x2 real-time guidance & animated titles"));
-  Serial.println(F("        - Peripherals       : Buzzer, Red/Green LEDs, 60-LED WS2812B strip & limit switches"));
+  Serial.println(F("        - Peripherals       : Buzzer, Red/Green LEDs & 60-LED WS2812B strip"));
   Serial.println(F("        - Interactive CLI   : Non-blocking Serial Monitor command listener"));
   Serial.println(F("        - Timers & Security : 18s scan / 20s placement watchdogs, 30s clock, state machine"));
 
@@ -4536,41 +4409,41 @@ void handleBookScan(const char* uid) {
     sessionStartTime = 0;
     lastSessionSecondLogged = 0;
 
-    // Store active book details & resolve target ShelfZone
-    strncpy(activeBookTitle, foundBook.title, sizeof(activeBookTitle) - 1);
-    activeBookTitle[sizeof(activeBookTitle) - 1] = '\0';
-    strncpy(activeBookUID, uid, sizeof(activeBookUID) - 1);
-    activeBookUID[sizeof(activeBookUID) - 1] = '\0';
-    activeBookShelf       = foundBook.shelf;
-    activeBookRack        = foundBook.rack;
-    activeTargetZoneIndex = findShelfZoneIndex(foundBook.shelf, foundBook.rack);
-
-    // Highlight target shelf zone in bright Green while keeping all other zones off
-    highlightShelfZone(activeTargetZoneIndex, stripColor(0, 255, 0), true);
+    // Resolve target ShelfZone and highlight it in bright Green on the WS2812B LED strip
+    int targetZoneIndex = findShelfZoneIndex(foundBook.shelf, foundBook.rack);
+    highlightShelfZone(targetZoneIndex, stripColor(0, 255, 0), true);
     digitalWrite(GREEN_LED_PIN, HIGH);
     Serial.print(F("[LED-STRIP] Highlighting Zone "));
-    Serial.print(activeTargetZoneIndex + 1);
+    Serial.print(targetZoneIndex + 1);
     Serial.print(F(" (LEDs "));
-    Serial.print(shelfZones[activeTargetZoneIndex].startLed);
+    Serial.print(shelfZones[targetZoneIndex].startLed);
     Serial.print(F("-"));
-    Serial.print(shelfZones[activeTargetZoneIndex].endLed);
-    Serial.print(F(", Switch GPIO "));
-    Serial.print(shelfZones[activeTargetZoneIndex].switchPin);
+    Serial.print(shelfZones[targetZoneIndex].endLed);
     Serial.println(F(") in GREEN"));
 
-    // Display book title + "Shelf:X  Rack:Y" on 16x2 LCD
+    // Queue BOOK_PROCESSED to Firestore
+    char note[160];
+    snprintf(note, sizeof(note), "Student authenticated & book mapped to Shelf %u, Rack %u",
+             foundBook.shelf, foundBook.rack);
+    queueFirestoreLog("BOOK_PROCESSED",
+                      activeStudentName,
+                      activeStudentUID,
+                      activeLoginTime,
+                      foundBook.title,
+                      uid,
+                      foundBook.shelf,
+                      foundBook.rack,
+                      note);
+
+    // Display book title + "Shelf:X  Rack:Y" on 16x2 LCD and hold LED zone lit for guidance
     displayBookLocationGuidance(foundBook.title, foundBook.shelf, foundBook.rack);
+    delay(8000);
 
-    // Prepare switch debounce states and transition to WAITING_FOR_PLACEMENT
-    initPlacementSwitchStates();
-    logStateTransition(WAITING_FOR_BOOK, WAITING_FOR_PLACEMENT);
-    currentState = WAITING_FOR_PLACEMENT;
-
-    placementStartTime = millis();
-    lastPlacementSecondLogged = 0;
-    Serial.print(F("[TIMER]    Placement timer started ("));
-    Serial.print(PLACEMENT_TIMEOUT_MS / 1000);
-    Serial.println(F("s window for physical book placement)"));
+    // Turn off LED strip, schedule immediate post-round sync, and reset to ready state
+    clearLedStrip();
+    triggerPostRoundSync = true;
+    Serial.println(F("[AUTH-SYNC] Completed one full book round. Scheduled immediate background cloud sync."));
+    resetSystem();
     return;
   }
 
@@ -4638,177 +4511,6 @@ void handleBookScan(const char* uid) {
   lastSessionSecondLogged = 0;
   Serial.println(F("[INFO]     Session timer renewed (+18s). Ready for book tag retry..."));
   showMessage("Tap Your Book...");
-}
-
-// Handles Physical Book Placement Verification (State 3: WAITING_FOR_PLACEMENT)
-void handleBookPlacementStep() {
-  int triggeredZone = pollLimitSwitches();
-
-  // Case 1: Correct Shelf Limit Switch Triggered (LOW)
-  if (triggeredZone != -1 && triggeredZone == activeTargetZoneIndex) {
-    Serial.print(F("[SUCCESS]  Physical book placement confirmed on Shelf "));
-    Serial.print(activeBookShelf);
-    Serial.print(F(", Rack "));
-    Serial.print(activeBookRack);
-    Serial.print(F(" (Zone "));
-    Serial.print(triggeredZone + 1);
-    Serial.print(F(", GPIO "));
-    Serial.print(shelfZones[triggeredZone].switchPin);
-    Serial.println(F(")"));
-
-    // Flash target LED zone bright Green
-    for (int f = 0; f < 2; f++) {
-      clearLedStrip();
-      delay(80);
-      highlightShelfZone(activeTargetZoneIndex, stripColor(0, 255, 0), true);
-      delay(120);
-    }
-
-    // Play success chime + Green LED pulses
-    indicateSuccess(2, 100);
-
-    // Show confirmation on LCD for 2 seconds
-    showMessage("Book Placed!", "Thank You!");
-    delay(2000);
-
-    // Queue BOOK_PROCESSED to Firestore confirming physical placement
-    char note[160];
-    snprintf(note, sizeof(note), "Student authenticated & book physically placed on Shelf %u, Rack %u (GPIO %u)",
-             activeBookShelf, activeBookRack, shelfZones[activeTargetZoneIndex].switchPin);
-    queueFirestoreLog("BOOK_PROCESSED",
-                      activeStudentName,
-                      activeStudentUID,
-                      activeLoginTime,
-                      activeBookTitle,
-                      activeBookUID,
-                      activeBookShelf,
-                      activeBookRack,
-                      note);
-
-    // Turn off LED strip, schedule immediate post-round sync, and reset to ready state
-    clearLedStrip();
-    triggerPostRoundSync = true;
-    Serial.println(F("[AUTH-SYNC] Completed one full book round. Scheduled immediate background cloud sync."));
-    resetSystem();
-    return;
-  }
-
-  // Case 2: Wrong Shelf Limit Switch Triggered (LOW)
-  if (triggeredZone != -1) {
-    char note[160];
-    snprintf(note, sizeof(note), "Book placed on WRONG Shelf %u, Rack %u (GPIO %u); expected Shelf %u, Rack %u",
-             shelfZones[triggeredZone].shelf,
-             shelfZones[triggeredZone].rack,
-             shelfZones[triggeredZone].switchPin,
-             activeBookShelf,
-             activeBookRack);
-
-    char moveLine[24];
-    snprintf(moveLine, sizeof(moveLine), "Move to S:%u R:%u",
-             (unsigned int)activeBookShelf, (unsigned int)activeBookRack);
-
-    // Queue MISPLACED_ALERT event to Firestore
-    queueFirestoreLog("MISPLACED_ALERT",
-                      activeStudentName,
-                      activeStudentUID,
-                      activeLoginTime,
-                      activeBookTitle,
-                      activeBookUID,
-                      shelfZones[triggeredZone].shelf,
-                      shelfZones[triggeredZone].rack,
-                      note);
-
-    // Flash wrong shelf's LED zone Red while keeping the correct shelf's zone Green
-    for (int f = 0; f < 3; f++) {
-      strip.clear();
-      highlightShelfZone(activeTargetZoneIndex, stripColor(0, 255, 0), false);
-      highlightShelfZone(triggeredZone, stripColor(255, 0, 0), false);
-      delay(120);
-      highlightShelfZone(activeTargetZoneIndex, stripColor(0, 255, 0), true);
-      delay(100);
-    }
-
-    // Keep wrong zone Red & target zone Green during warning buzzer + Red LED error display
-    strip.clear();
-    highlightShelfZone(activeTargetZoneIndex, stripColor(0, 255, 0), false);
-    highlightShelfZone(triggeredZone, stripColor(255, 0, 0), false);
-    showError("Wrong Shelf!", moveLine, note);
-
-    // Restore clean guidance: only target zone Green, wrong zone off, and restore book title + Shelf/Rack on LCD
-    highlightShelfZone(activeTargetZoneIndex, stripColor(0, 255, 0), true);
-    digitalWrite(GREEN_LED_PIN, HIGH);
-
-    char locationLine[24];
-    snprintf(locationLine, sizeof(locationLine), "Shelf:%u  Rack:%u",
-             (unsigned int)activeBookShelf, (unsigned int)activeBookRack);
-    char titlePreview[17];
-    strncpy(titlePreview, activeBookTitle, 16);
-    titlePreview[16] = '\0';
-    showMessage(titlePreview, locationLine);
-
-    // Renew placement timer so student can move the book to the correct shelf
-    placementStartTime = millis();
-    lastPlacementSecondLogged = 0;
-    Serial.print(F("[TIMER]    Placement timer renewed ("));
-    Serial.print(PLACEMENT_TIMEOUT_MS / 1000);
-    Serial.println(F("s) after wrong-shelf alert. Waiting for correct placement..."));
-    return;
-  }
-
-  // Case 3: Placement Timeout Monitoring (20 seconds)
-  unsigned long elapsedMs = millis() - placementStartTime;
-  unsigned long elapsedSec = elapsedMs / 1000;
-
-  if (elapsedSec > lastPlacementSecondLogged && elapsedSec <= (PLACEMENT_TIMEOUT_MS / 1000)) {
-    lastPlacementSecondLogged = elapsedSec;
-    Serial.print(F("[TIMER]    Waiting for book placement: Second "));
-    Serial.print(elapsedSec);
-    Serial.print(F(" of "));
-    Serial.print(PLACEMENT_TIMEOUT_MS / 1000);
-    Serial.println(F("s"));
-  }
-
-  if (elapsedMs >= PLACEMENT_TIMEOUT_MS) {
-    Serial.print(F("[WARN]     Placement timed out: No switch triggered within "));
-    Serial.print(PLACEMENT_TIMEOUT_MS / 1000);
-    Serial.println(F(" seconds."));
-
-    showMessage("Placement Time", "Please Retry");
-
-    // Flash target LED zone Red + play 2 warning beeps simultaneously with Red LED
-    digitalWrite(GREEN_LED_PIN, LOW);
-    for (int i = 0; i < 2; i++) {
-      highlightShelfZone(activeTargetZoneIndex, stripColor(255, 0, 0), true);
-      digitalWrite(RED_LED_PIN, HIGH);
-      digitalWrite(BUZZER_PIN, HIGH);
-      delay(180);
-
-      clearLedStrip();
-      digitalWrite(RED_LED_PIN, LOW);
-      digitalWrite(BUZZER_PIN, LOW);
-      if (i < 1) {
-        delay(140);
-      }
-    }
-    delay(1200);
-
-    // Queue PLACEMENT_TIMEOUT event to Firestore
-    char timeoutNote[160];
-    snprintf(timeoutNote, sizeof(timeoutNote), "Book placement timed out after %u seconds (expected Shelf %u, Rack %u)",
-             (unsigned int)(PLACEMENT_TIMEOUT_MS / 1000), activeBookShelf, activeBookRack);
-    queueFirestoreLog("PLACEMENT_TIMEOUT",
-                      activeStudentName,
-                      activeStudentUID,
-                      activeLoginTime,
-                      activeBookTitle,
-                      activeBookUID,
-                      activeBookShelf,
-                      activeBookRack,
-                      timeoutNote);
-
-    clearLedStrip();
-    resetSystem();
-  }
 }
 
 // =========================================================================================
@@ -4943,31 +4645,6 @@ void runHardwareDiagnostics() {
   clearLedStrip();
   logSuccess(F("WS2812B 60-LED strip startup sweep complete (strip cleared)"));
 
-  // 3c. Configure Lever Micro Limit Switches (INPUT_PULLUP, LOW = book placed)
-  Serial.println(F("[BOOT]     Configuring Shelf Lever Micro Limit Switches (INPUT_PULLUP)..."));
-  for (size_t i = 0; i < NUM_LIMIT_SWITCHES; i++) {
-    pinMode(LIMIT_SWITCH_PINS[i], INPUT_PULLUP);
-  }
-  initPlacementSwitchStates();
-  for (size_t i = 0; i < NUM_SHELF_ZONES; i++) {
-    int state = digitalRead(shelfZones[i].switchPin);
-    Serial.print(F("           - Zone "));
-    Serial.print(i + 1);
-    Serial.print(F(" (Shelf "));
-    Serial.print(shelfZones[i].shelf);
-    Serial.print(F(", Rack "));
-    Serial.print(shelfZones[i].rack);
-    Serial.print(F(" | LEDs "));
-    Serial.print(shelfZones[i].startLed);
-    Serial.print(F("-"));
-    Serial.print(shelfZones[i].endLed);
-    Serial.print(F(" | GPIO "));
-    Serial.print(shelfZones[i].switchPin);
-    Serial.print(F("): "));
-    Serial.println(state == LOW ? F("PRESSED (LOW)") : F("OPEN (HIGH)"));
-  }
-  logSuccess(F("Shelf limit switches configured and initial states logged"));
-
   // 4. Print Database Configuration Summary
   Serial.println(F("[BOOT]     Database Configuration:"));
   Serial.println(F("           - Student Roster: Offline-First Cloud Cache (Firestore: student_names / NVS: \"students\")"));
@@ -5079,7 +4756,6 @@ void setup() {
   Serial.println(F("           System & Task Manager:"));
   Serial.println(F("           - 'all'      : ESP32 Task Manager (RAM, ROM, Core 0 & Core 1 tasks)"));
   Serial.println(F("           - 'testled'  : Run calibrated 60-LED WS2812B color test"));
-  Serial.println(F("           - 'switches' : Print live state (PRESSED/OPEN) of all limit switches"));
   Serial.println(F("           Combined (Both):"));
   Serial.println(F("           - 'rom'     : Inspect all persistent ROM (students, books, logs & RAM)"));
   Serial.println(F("           - 'upt'     : Force immediate on-demand Firestore sync of both"));
@@ -5251,26 +4927,23 @@ void checkSerialCommands() {
           actionSummary = "Erased provisioned Wi-Fi credentials from NVS ROM and triggered Captive Portal 'ShelfSense-Setup'.";
           serialOutput = "[PORTAL] Erased provisioned Wi-Fi from ROM; started Captive Portal 'ShelfSense-Setup'.";
 
-        // 6. Hardware Diagnostics CLI Commands (LED Strip & Limit Switches)
+        // 6. Hardware Diagnostics CLI Commands (LED Strip)
         } else if (cmd == "testled") {
           runLedColorTest();
           actionSummary = "Executed calibrated 60-LED WS2812B color test (Red at 75%, Green, Blue, White).";
           serialOutput = "[TEST-LED] Executed calibrated 60-LED WS2812B color test using stripColor().";
-        } else if (cmd == "switches") {
-          printLimitSwitchStates(serialOutput);
-          actionSummary = "Inspected live PRESSED/OPEN states of all configured shelf lever micro limit switches.";
 
         } else {
           Serial.print(F("[SERIAL] Unknown command: '"));
           Serial.print(serialBuffer);
           Serial.println(F("'. Supported commands:"));
-          Serial.println(F("         System:   'all', 'testled', 'switches'"));
+          Serial.println(F("         System:   'all', 'testled'"));
           Serial.println(F("         Combined: 'rom', 'upt', 'clr', 'clrupt'"));
           Serial.println(F("         Students: 'roms', 'upts', 'clrs', 'clrupts'"));
           Serial.println(F("         Books:    'romb', 'uptb', 'clrb', 'clruptb'"));
           Serial.println(F("         Wi-Fi:    'wifi', 'portal', 'clrwifi'"));
           actionSummary = "Unrecognized command received in Serial CLI.";
-          serialOutput = "[SERIAL] Unknown command: '" + serialBuffer + "'. Supported commands: 'all', 'testled', 'switches', 'rom', 'roms', 'romb', 'upt', 'upts', 'uptb', 'clr', 'clrs', 'clrb', 'clrupt', 'clrupts', 'clruptb', 'wifi', 'portal', 'clrwifi'.";
+          serialOutput = "[SERIAL] Unknown command: '" + serialBuffer + "'. Supported commands: 'all', 'testled', 'rom', 'roms', 'romb', 'upt', 'upts', 'uptb', 'clr', 'clrs', 'clrb', 'clrupt', 'clrupts', 'clruptb', 'wifi', 'portal', 'clrwifi'.";
           execStatus = "UNKNOWN_COMMAND";
         }
 
@@ -5378,13 +5051,6 @@ void loop() {
       resetSystem();
       return;
     }
-  }
-
-  // Non-blocking physical book placement verification in WAITING_FOR_PLACEMENT (20-second timeout)
-  if (currentState == WAITING_FOR_PLACEMENT) {
-    handleBookPlacementStep();
-    delay(captivePortalRunning ? 5 : 10);
-    return;
   }
 
   // Check if a new RFID card is present on the reader
