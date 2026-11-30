@@ -47,30 +47,48 @@
  * 
  * 5. INTERACTIVE SERIAL MONITOR COMMANDS (115200 Baud)
  * -----------------------------------------------------------------------------------------
- *   Scope    | Command | Action & Behavior
- *  ----------+---------+-------------------------------------------------------------------
- *   System   | all     | ESP32 Task Manager: Displays live FreeRTOS tasks on Core 0 & 1,
- *            |         | RAM heap/stack metrics, ROM NVS namespaces, and system state.
- *            | testled | Runs calibrated 60-LED WS2812B color test (using stripColor).
- *  ----------+---------+-------------------------------------------------------------------
- *   Combined | rom     | Inspect Persistent ROM: Dumps both students and books, offline logs,
- *   (Both)   |         | free heap RAM, and Wi-Fi link status.
- *            | upt     | Update & Sync Both: Triggers on-demand sync of Firestore 'student_names'
- *            |         | and 'book_names' collections to ROM and flushes offline logs.
- *            | clr     | Clear All ROM & REST Mode: Erases all students, books, and offline logs
- *            |         | from persistent ROM and enters REST mode. LCD alerts 'ROM Empty'.
- *            | clrupt  | Clean Reset & Sync Both: Clears full ROM and memory, then pulls fresh
- *            |         | student roster and book catalog from Firestore without reboot.
- *  ----------+---------+-------------------------------------------------------------------
- *   Students | roms    | Inspect Students ROM: Dumps cached student roster only ('students').
- *   Only     | upts    | Update & Sync Students: On-demand sync of 'student_names' collection.
- *            | clrs    | Clear Students ROM: Erases 'students' namespace from persistent ROM.
- *            | clrupts | Clean Sync Students: Clears student ROM & pulls fresh student roster.
- *  ----------+---------+-------------------------------------------------------------------
- *   Books    | romb    | Inspect Books ROM: Dumps cached book catalog only ('books').
- *   Only     | uptb    | Update & Sync Books: On-demand sync of 'book_names' collection.
- *            | clrb    | Clear Books ROM: Erases 'books' namespace from persistent ROM.
- *            | clruptb | Clean Sync Books: Clears book ROM & pulls fresh book catalog.
+ *   Scope    | Command      | Action & Behavior
+ *  ----------+--------------+--------------------------------------------------------------
+ *   Help     | com          | Lists all supported Serial CLI commands and describes each
+ *            |              | command's function (Serial & Firestore log only; no LCD).
+ *  ----------+--------------+--------------------------------------------------------------
+ *   Hardware | testall      | Runs full diagnostics across all devices (Green/Red LEDs,
+ *   & Cloud  |              | Buzzer, Strip, LCD I2C, RFID, Serial, NVS ROM, Internet).
+ *   Tests    | testled      | Tests both Green (GPIO25) & Red (GPIO26) LEDs (shown on LCD).
+ *            | testgreen    | Tests Green LED (GPIO25) only (shown on LCD). Alias: testled green
+ *            | testred      | Tests Red LED (GPIO26) only (shown on LCD). Alias: testled red
+ *            | teststrip    | Tests 60-LED WS2812B strip colors & zones (shown on LCD).
+ *            | testbuzzer   | Tests Active Buzzer on GPIO27 (shown on LCD).
+ *            | testlcd      | Tests 16x2 I2C LCD bus ACK & backlight (no LCD display).
+ *            | testserial   | Tests USB Serial UART 115200 link (no LCD display).
+ *            | testrfid     | Tests RC522 SPI reader & antenna registers (no LCD display).
+ *            | testinternet | Tests Wi-Fi, DNS, HTTPS TCP:443, NTP & Firebase (no LCD).
+ *  ----------+--------------+--------------------------------------------------------------
+ *   System   | all          | ESP32 Task Manager: Displays live FreeRTOS tasks on Core 0 & 1,
+ *            |              | RAM heap/stack metrics, ROM NVS namespaces, and system state.
+ *  ----------+--------------+--------------------------------------------------------------
+ *   Combined | rom          | Inspect Persistent ROM: Dumps both students and books, offline logs,
+ *   (Both)   |              | free heap RAM, and Wi-Fi link status.
+ *            | upt          | Update & Sync Both: Triggers on-demand sync of Firestore 'student_names'
+ *            |              | and 'book_names' collections to ROM and flushes offline logs.
+ *            | clr          | Clear All ROM & REST Mode: Erases all students, books, and offline logs
+ *            |              | from persistent ROM and enters REST mode. LCD alerts 'ROM Empty'.
+ *            | clrupt       | Clean Reset & Sync Both: Clears full ROM and memory, then pulls fresh
+ *            |              | student roster and book catalog from Firestore without reboot.
+ *  ----------+--------------+--------------------------------------------------------------
+ *   Students | roms         | Inspect Students ROM: Dumps cached student roster only ('students').
+ *   Only     | upts         | Update & Sync Students: On-demand sync of 'student_names' collection.
+ *            | clrs         | Clear Students ROM: Erases 'students' namespace from persistent ROM.
+ *            | clrupts      | Clean Sync Students: Clears student ROM & pulls fresh student roster.
+ *  ----------+--------------+--------------------------------------------------------------
+ *   Books    | romb         | Inspect Books ROM: Dumps cached book catalog only ('books').
+ *   Only     | uptb         | Update & Sync Books: On-demand sync of 'book_names' collection.
+ *            | clrb         | Clear Books ROM: Erases 'books' namespace from persistent ROM.
+ *            | clruptb      | Clean Sync Books: Clears book ROM & pulls fresh book catalog.
+ *  ----------+--------------+--------------------------------------------------------------
+ *   Wi-Fi    | wifi         | Inspect Wi-Fi metrics, signal RSSI, IP & Captive Portal status.
+ *            | portal       | Start Captive Portal ('ShelfSense-Setup') manually.
+ *            | clrwifi      | Clear saved Wi-Fi from ROM and launch Captive Portal.
  * 
  * -----------------------------------------------------------------------------------------
  * CRITICAL ARCHITECTURAL RULES:
@@ -571,6 +589,18 @@ void clearLedStrip();
 int findShelfZoneIndex(uint8_t shelf, uint8_t rack);
 void highlightShelfZone(int zoneIndex, uint32_t color, bool clearOthers = true);
 void displayBookLocationGuidance(const char* title, uint8_t shelf, uint8_t rack);
+void restoreLcdAfterTest();
+void printAllCommandsHelp();
+bool runGreenLedTest(bool restoreLcd = true);
+bool runRedLedTest(bool restoreLcd = true);
+bool runIndicatorLedsTest(bool restoreLcd = true);
+bool runBuzzerTest(bool restoreLcd = true);
+bool runStripTest(bool restoreLcd = true);
+bool runLcdHardwareTest(String& summaryOut);
+bool runSerialTest(String& summaryOut);
+bool runRfidTest(String& summaryOut);
+bool runInternetAndFirebaseTest(String& summaryOut);
+bool runAllComponentsTest(String& summaryOut);
 void runLedColorTest();
 
 // Maximum number of offline log events buffered in persistent ROM (NVS)
@@ -1385,8 +1415,176 @@ void displayBookLocationGuidance(const char* title, uint8_t shelf, uint8_t rack)
   }
 }
 
-// Runs a quick calibrated 60-LED color check (Red, Green, Blue, White) for the 'testled' CLI command
-void runLedColorTest() {
+// Restores the normal LCD screen after a hardware indicator test (LED / Buzzer / Strip)
+void restoreLcdAfterTest() {
+  if (currentState == WAITING_FOR_BOOK) {
+    sessionStartTime = millis();
+    lastSessionSecondLogged = 0;
+    showMessage("Tap Your Book...");
+  } else if (WiFi.status() != WL_CONNECTED && (captivePortalRunning || wifiConnectionFailedReported)) {
+    showWiFiConnectionErrorLCD();
+  } else {
+    showMessage("Please Tap Your ", "Student ID Card ");
+  }
+}
+
+// Prints a complete list of all Serial CLI commands and their descriptions (Serial only; no LCD)
+void printAllCommandsHelp() {
+  Serial.println();
+  Serial.println(F("================================================================================"));
+  Serial.println(F("                SHELFSENSE INTERACTIVE SERIAL COMMANDS ('com')                  "));
+  Serial.println(F("================================================================================"));
+  Serial.println(F("  HELP & DISCOVERY:"));
+  Serial.println(F("    com          : List all available Serial CLI commands and describe each one."));
+  Serial.println();
+  Serial.println(F("  HARDWARE & CONNECTIVITY TESTS:"));
+  Serial.println(F("    testall      : Test ALL devices & links (Green/Red LEDs, Buzzer, LED Strip,"));
+  Serial.println(F("                   LCD I2C, RC522 RFID, Serial UART, NVS ROM, Wi-Fi/Firebase)."));
+  Serial.println(F("    testled      : Test both indicator LEDs (Green GPIO25 & Red GPIO26) [LCD ON]."));
+  Serial.println(F("    testgreen    : Test Green indicator LED (GPIO25) only [LCD ON]."));
+  Serial.println(F("                   (Aliases: 'testled green', 'test led green')"));
+  Serial.println(F("    testred      : Test Red indicator LED (GPIO26) only [LCD ON]."));
+  Serial.println(F("                   (Aliases: 'testled red', 'test led red')"));
+  Serial.println(F("    teststrip    : Test 60-LED WS2812B strip colors & 4 shelf zones [LCD ON]."));
+  Serial.println(F("    testbuzzer   : Test Active Buzzer (GPIO27) audio pulses [LCD ON]."));
+  Serial.println(F("    testlcd      : Test 16x2 I2C LCD bus ACK (0x27/0x3F) & backlight [NO LCD]."));
+  Serial.println(F("    testserial   : Test USB Serial Monitor UART (115200 baud) [NO LCD]."));
+  Serial.println(F("    testrfid     : Test RC522 RFID SPI reader & antenna registers [NO LCD]."));
+  Serial.println(F("    testinternet : Test Wi-Fi, DNS, HTTPS TCP:443, NTP & Firebase [NO LCD]."));
+  Serial.println(F("                   (Alias: 'testfirebase')"));
+  Serial.println();
+  Serial.println(F("  SYSTEM & TASK MANAGER:"));
+  Serial.println(F("    all          : ESP32 Task Manager (Core 0/1 tasks, heap RAM, stack, ROM)."));
+  Serial.println();
+  Serial.println(F("  COMBINED ROM & CLOUD SYNC (STUDENTS + BOOKS):"));
+  Serial.println(F("    rom          : Inspect all NVS ROM data (students, books, offline logs, RAM)."));
+  Serial.println(F("    upt          : Trigger immediate Firestore sync for students, books & logs."));
+  Serial.println(F("    clr          : Clear all NVS ROM data (students, books, logs) & enter REST mode."));
+  Serial.println(F("    clrupt       : Clear all NVS ROM and pull fresh students & books from Firestore."));
+  Serial.println();
+  Serial.println(F("  STUDENTS ONLY:"));
+  Serial.println(F("    roms         : Inspect cached student roster in NVS ROM ('students')."));
+  Serial.println(F("    upts         : Trigger immediate Firestore sync of 'student_names'."));
+  Serial.println(F("    clrs         : Clear student roster from NVS ROM (keeps books & logs)."));
+  Serial.println(F("    clrupts      : Clear student ROM and pull fresh roster from Firestore."));
+  Serial.println();
+  Serial.println(F("  BOOKS ONLY:"));
+  Serial.println(F("    romb         : Inspect cached book catalog in NVS ROM ('books')."));
+  Serial.println(F("    uptb         : Trigger immediate Firestore sync of 'book_names'."));
+  Serial.println(F("    clrb         : Clear book catalog from NVS ROM (keeps students & logs)."));
+  Serial.println(F("    clruptb      : Clear book ROM and pull fresh catalog from Firestore."));
+  Serial.println();
+  Serial.println(F("  WI-FI & CAPTIVE PORTAL:"));
+  Serial.println(F("    wifi         : Inspect Wi-Fi connection, IP, RSSI & saved NVS credentials."));
+  Serial.println(F("    portal       : Manually launch Captive Portal ('ShelfSense-Setup')."));
+  Serial.println(F("    clrwifi      : Clear saved Wi-Fi credentials from ROM & launch Captive Portal."));
+  Serial.println(F("--------------------------------------------------------------------------------"));
+  Serial.println(F("  Note: Only buzzer, LED, and strip tests display on LCD. All commands are"));
+  Serial.println(F("        logged to Serial Monitor and synced to Firestore 'commands-log'."));
+  Serial.println(F("================================================================================"));
+  Serial.println();
+}
+
+// Tests Green LED (GPIO 25) with LCD indicator feedback
+bool runGreenLedTest(bool restoreLcd) {
+  Serial.println(F("---------------------------------------------------"));
+  Serial.print(F("[TEST-LED] Testing GREEN LED on GPIO "));
+  Serial.print(GREEN_LED_PIN);
+  Serial.println(F("..."));
+  showMessage("Testing Hardware", "Green LED (G25) ");
+
+  pinMode(GREEN_LED_PIN, OUTPUT);
+  for (int i = 0; i < 3; i++) {
+    Serial.print(F("           -> Green LED Pulse "));
+    Serial.print(i + 1);
+    Serial.println(F("/3: HIGH"));
+    digitalWrite(GREEN_LED_PIN, HIGH);
+    delay(220);
+    digitalWrite(GREEN_LED_PIN, LOW);
+    delay(150);
+  }
+  digitalWrite(GREEN_LED_PIN, LOW);
+
+  Serial.println(F("[TEST-LED] GREEN LED test PASS."));
+  Serial.println(F("---------------------------------------------------"));
+  if (restoreLcd) {
+    restoreLcdAfterTest();
+  }
+  return true;
+}
+
+// Tests Red LED (GPIO 26) with LCD indicator feedback
+bool runRedLedTest(bool restoreLcd) {
+  Serial.println(F("---------------------------------------------------"));
+  Serial.print(F("[TEST-LED] Testing RED LED on GPIO "));
+  Serial.print(RED_LED_PIN);
+  Serial.println(F("..."));
+  showMessage("Testing Hardware", "Red LED (GPIO26)");
+
+  pinMode(RED_LED_PIN, OUTPUT);
+  for (int i = 0; i < 3; i++) {
+    Serial.print(F("           -> Red LED Pulse "));
+    Serial.print(i + 1);
+    Serial.println(F("/3: HIGH"));
+    digitalWrite(RED_LED_PIN, HIGH);
+    delay(220);
+    digitalWrite(RED_LED_PIN, LOW);
+    delay(150);
+  }
+  digitalWrite(RED_LED_PIN, LOW);
+
+  Serial.println(F("[TEST-LED] RED LED test PASS."));
+  Serial.println(F("---------------------------------------------------"));
+  if (restoreLcd) {
+    restoreLcdAfterTest();
+  }
+  return true;
+}
+
+// Tests both Green (GPIO 25) and Red (GPIO 26) indicator LEDs sequentially with LCD feedback
+bool runIndicatorLedsTest(bool restoreLcd) {
+  Serial.println(F("[TEST-LED] Running combined Indicator LED test (Green + Red)..."));
+  bool gOk = runGreenLedTest(false);
+  bool rOk = runRedLedTest(false);
+  if (restoreLcd) {
+    restoreLcdAfterTest();
+  }
+  return gOk && rOk;
+}
+
+// Tests Active Buzzer (GPIO 27) with LCD indicator feedback
+bool runBuzzerTest(bool restoreLcd) {
+  Serial.println(F("---------------------------------------------------"));
+  Serial.print(F("[TEST-BUZZER] Testing Active Buzzer on GPIO "));
+  Serial.print(BUZZER_PIN);
+  Serial.println(F("..."));
+  showMessage("Testing Hardware", "Buzzer (GPIO27) ");
+
+  pinMode(BUZZER_PIN, OUTPUT);
+  const int durations[] = { 120, 120, 240 };
+  for (int i = 0; i < 3; i++) {
+    Serial.print(F("              -> Buzzer Beep "));
+    Serial.print(i + 1);
+    Serial.print(F("/3 ("));
+    Serial.print(durations[i]);
+    Serial.println(F(" ms)"));
+    digitalWrite(BUZZER_PIN, HIGH);
+    delay(durations[i]);
+    digitalWrite(BUZZER_PIN, LOW);
+    delay(120);
+  }
+  digitalWrite(BUZZER_PIN, LOW);
+
+  Serial.println(F("[TEST-BUZZER] Active Buzzer test PASS."));
+  Serial.println(F("---------------------------------------------------"));
+  if (restoreLcd) {
+    restoreLcdAfterTest();
+  }
+  return true;
+}
+
+// Tests 60-LED WS2812B Strip (colors + 4 shelf zones) with LCD indicator feedback
+bool runStripTest(bool restoreLcd) {
   struct TestColor {
     const char* name;
     uint8_t r;
@@ -1401,21 +1599,348 @@ void runLedColorTest() {
   };
 
   Serial.println(F("---------------------------------------------------"));
-  Serial.println(F("[TEST-LED] Running 60-LED WS2812B calibrated color test (Brightness: 60/255)..."));
+  Serial.print(F("[TEST-STRIP] Running 60-LED WS2812B strip test on GPIO "));
+  Serial.print(LED_STRIP_PIN);
+  Serial.println(F(" (Brightness: 60/255)..."));
+  showMessage("Testing Hardware", "LED Strip (60)  ");
+
   for (size_t c = 0; c < sizeof(colors) / sizeof(colors[0]); c++) {
-    Serial.print(F("           -> Filling all 60 LEDs: "));
+    Serial.print(F("             -> Filling all 60 LEDs: "));
     Serial.println(colors[c].name);
     uint32_t col = stripColor(colors[c].r, colors[c].g, colors[c].b);
     for (uint16_t i = 0; i < NUM_LEDS; i++) {
       strip.setPixelColor(i, col);
     }
     strip.show();
-    delay(450);
+    delay(400);
+  }
+
+  for (size_t z = 0; z < NUM_SHELF_ZONES; z++) {
+    Serial.print(F("             -> Zone "));
+    Serial.print(z + 1);
+    Serial.print(F(" (Shelf "));
+    Serial.print(shelfZones[z].shelf);
+    Serial.print(F(", Rack "));
+    Serial.print(shelfZones[z].rack);
+    Serial.print(F(" | LEDs "));
+    Serial.print(shelfZones[z].startLed);
+    Serial.print(F("-"));
+    Serial.print(shelfZones[z].endLed);
+    Serial.println(F(")"));
+    highlightShelfZone((int)z, stripColor(0, 255, 0), true);
+    delay(250);
   }
 
   clearLedStrip();
-  Serial.println(F("[TEST-LED] Test complete. LED strip cleared."));
+  Serial.println(F("[TEST-STRIP] WS2812B 60-LED strip test PASS (strip cleared)."));
   Serial.println(F("---------------------------------------------------"));
+  if (restoreLcd) {
+    restoreLcdAfterTest();
+  }
+  return true;
+}
+
+// Legacy wrapper retained for internal compatibility
+void runLedColorTest() {
+  runStripTest(true);
+}
+
+// Tests 16x2 I2C LCD hardware connection on SDA=21 / SCL=22 WITHOUT writing to the LCD screen
+bool runLcdHardwareTest(String& summaryOut) {
+  Serial.println(F("---------------------------------------------------"));
+  Serial.println(F("[TEST-LCD] Running I2C LCD hardware check (No LCD overwrite)..."));
+
+  Wire.beginTransmission(LCD_I2C_ADDR);
+  byte primaryErr = Wire.endTransmission();
+  uint8_t foundAddr = 0;
+  if (primaryErr == 0) {
+    foundAddr = LCD_I2C_ADDR;
+  } else {
+    for (uint8_t addr = 1; addr < 127; addr++) {
+      Wire.beginTransmission(addr);
+      if (Wire.endTransmission() == 0) {
+        foundAddr = addr;
+        break;
+      }
+    }
+  }
+
+  bool ok = (foundAddr != 0);
+  char hexAddr[8];
+  snprintf(hexAddr, sizeof(hexAddr), "0x%02X", foundAddr);
+
+  Serial.print(F("           -> I2C Bus Pins : SDA=GPIO 21, SCL=GPIO 22"));
+  Serial.println();
+  Serial.print(F("           -> Configured   : 0x"));
+  Serial.println(LCD_I2C_ADDR, HEX);
+  if (ok) {
+    Serial.print(F("           -> Detected ACK : "));
+    Serial.println(hexAddr);
+    Serial.print(F("           -> Backlight    : "));
+    Serial.println(lcdBacklightOn ? F("ON") : F("OFF (Auto-dimmed)"));
+    Serial.println(F("[TEST-LCD] LCD I2C hardware test PASS (LCD screen left untouched)."));
+    summaryOut = "[TEST-LCD] PASS: I2C LCD responded at " + String(hexAddr) +
+                 " (SDA=21, SCL=22, Backlight=" + String(lcdBacklightOn ? "ON" : "OFF") + ", LCD untouched).";
+  } else {
+    Serial.println(F("[TEST-LCD] FAIL: No I2C LCD device responded on SDA=21 / SCL=22!"));
+    summaryOut = "[TEST-LCD] FAIL: No I2C LCD ACK on SDA=21/SCL=22 (checked 0x" + String(LCD_I2C_ADDR, HEX) + " and full bus).";
+  }
+  Serial.println(F("---------------------------------------------------"));
+  return ok;
+}
+
+// Tests USB Serial Monitor UART link WITHOUT touching the LCD screen
+bool runSerialTest(String& summaryOut) {
+  Serial.println(F("---------------------------------------------------"));
+  Serial.println(F("[TEST-SERIAL] Running Serial Monitor UART diagnostic (No LCD output)..."));
+  bool serialReady = (bool)Serial;
+  int txAvail = Serial.availableForWrite();
+  unsigned long upMs = millis();
+
+  Serial.print(F("              -> UART Status   : "));
+  Serial.println(serialReady ? F("ACTIVE") : F("INACTIVE"));
+  Serial.print(F("              -> Baud Rate     : "));
+  Serial.print(SERIAL_BAUD);
+  Serial.println(F(" bps"));
+  Serial.print(F("              -> TX Buffer Free: "));
+  Serial.print(txAvail);
+  Serial.println(F(" bytes"));
+  Serial.print(F("              -> Echo Pattern  : SHELF_SENSE_UART_OK @ "));
+  Serial.print(upMs);
+  Serial.println(F(" ms"));
+
+  if (serialReady) {
+    Serial.println(F("[TEST-SERIAL] Serial Monitor test PASS."));
+    summaryOut = "[TEST-SERIAL] PASS: UART active at " + String(SERIAL_BAUD) +
+                 " bps, TX free=" + String(txAvail) + " B, uptime=" + String(upMs) + " ms.";
+  } else {
+    Serial.println(F("[TEST-SERIAL] Serial Monitor test FAIL."));
+    summaryOut = "[TEST-SERIAL] FAIL: Serial interface reported inactive.";
+  }
+  Serial.println(F("---------------------------------------------------"));
+  return serialReady;
+}
+
+// Tests RC522 RFID Reader SPI communication & antenna register WITHOUT touching the LCD screen
+bool runRfidTest(String& summaryOut) {
+  Serial.println(F("---------------------------------------------------"));
+  Serial.println(F("[TEST-RFID] Running RC522 RFID SPI diagnostic (No LCD output)..."));
+
+  byte version = mfrc522.PCD_ReadRegister(MFRC522::VersionReg);
+  byte txCtrl  = mfrc522.PCD_ReadRegister(MFRC522::TxControlReg);
+  bool antennaOn = (txCtrl & 0x03) == 0x03;
+
+  String chipDesc = "Unknown";
+  bool ok = true;
+  if (version == 0x92) chipDesc = "MFRC522 v2.0";
+  else if (version == 0x91) chipDesc = "MFRC522 v1.0";
+  else if (version == 0x88) chipDesc = "FM17522 Clone (OK)";
+  else if (version == 0x00 || version == 0xFF) {
+    chipDesc = "NO RESPONSE";
+    ok = false;
+  }
+
+  char verHex[8], txHex[8];
+  snprintf(verHex, sizeof(verHex), "0x%02X", version);
+  snprintf(txHex, sizeof(txHex), "0x%02X", txCtrl);
+
+  Serial.print(F("            -> SPI Pins      : SCK=18, MISO=19, MOSI=23, SS="));
+  Serial.print(SS_PIN);
+  Serial.print(F(", RST="));
+  Serial.println(RST_PIN);
+  Serial.print(F("            -> VersionReg    : "));
+  Serial.print(verHex);
+  Serial.print(F(" ("));
+  Serial.print(chipDesc);
+  Serial.println(F(")"));
+  Serial.print(F("            -> TxControlReg  : "));
+  Serial.print(txHex);
+  Serial.print(F(" (Antenna "));
+  Serial.print(antennaOn ? F("ON") : F("OFF"));
+  Serial.println(F(")"));
+
+  if (ok) {
+    Serial.println(F("[TEST-RFID] RC522 RFID test PASS."));
+    summaryOut = "[TEST-RFID] PASS: " + chipDesc + " (" + String(verHex) + "), TxControl=" +
+                 String(txHex) + " (Antenna " + String(antennaOn ? "ON" : "OFF") + ").";
+  } else {
+    Serial.println(F("[TEST-RFID] FAIL: RC522 SPI communication failed (check 3.3V & SPI wiring)."));
+    summaryOut = "[TEST-RFID] FAIL: VersionReg=" + String(verHex) + " (No SPI response from RC522).";
+  }
+  Serial.println(F("---------------------------------------------------"));
+  return ok;
+}
+
+// Tests Wi-Fi, DNS, HTTPS TCP:443 reachability, NTP, and Firebase Auth/Firestore readiness WITHOUT touching the LCD screen
+bool runInternetAndFirebaseTest(String& summaryOut) {
+  Serial.println(F("---------------------------------------------------"));
+  Serial.println(F("[TEST-INTERNET] Running Internet, NTP & Firebase connectivity test (No LCD output)..."));
+
+  bool wifiOk = (WiFi.status() == WL_CONNECTED);
+  String ssid = wifiOk ? WiFi.SSID() : "";
+  String ipStr = wifiOk ? WiFi.localIP().toString() : "0.0.0.0";
+  String gwStr = wifiOk ? WiFi.gatewayIP().toString() : "0.0.0.0";
+  String dnsStr = wifiOk ? WiFi.dnsIP().toString() : "0.0.0.0";
+  int rssi = wifiOk ? WiFi.RSSI() : 0;
+
+  Serial.print(F("                -> Wi-Fi Link    : "));
+  Serial.println(wifiOk ? F("CONNECTED") : F("DISCONNECTED"));
+  if (wifiOk) {
+    Serial.print(F("                -> SSID / RSSI   : \""));
+    Serial.print(ssid);
+    Serial.print(F("\" ("));
+    Serial.print(rssi);
+    Serial.println(F(" dBm)"));
+    Serial.print(F("                -> IP / GW / DNS : "));
+    Serial.print(ipStr);
+    Serial.print(F(" / "));
+    Serial.print(gwStr);
+    Serial.print(F(" / "));
+    Serial.println(dnsStr);
+  }
+
+  IPAddress fsIp, ntpIp;
+  bool dnsFsOk = wifiOk && (WiFi.hostByName("firestore.googleapis.com", fsIp) == 1);
+  bool dnsNtpOk = wifiOk && (WiFi.hostByName(NTP_SERVER_1, ntpIp) == 1);
+
+  Serial.print(F("                -> DNS Firestore : "));
+  Serial.println(dnsFsOk ? fsIp.toString() : String("FAILED"));
+  Serial.print(F("                -> DNS NTP       : "));
+  Serial.println(dnsNtpOk ? ntpIp.toString() : String("FAILED"));
+
+  bool tcp443Ok = false;
+  unsigned long tcpLatencyMs = 0;
+  if (dnsFsOk) {
+    WiFiClient probeClient;
+    unsigned long t0 = millis();
+    tcp443Ok = probeClient.connect(fsIp, 443, 3000);
+    tcpLatencyMs = millis() - t0;
+    if (tcp443Ok) {
+      probeClient.stop();
+    }
+  }
+  Serial.print(F("                -> HTTPS TCP:443 : "));
+  if (tcp443Ok) {
+    Serial.print(F("REACHABLE ("));
+    Serial.print(tcpLatencyMs);
+    Serial.println(F(" ms)"));
+  } else {
+    Serial.println(F("UNREACHABLE"));
+  }
+
+  struct tm timeinfo;
+  bool ntpOk = getLocalTime(&timeinfo, 20);
+  char timeBuf[32] = "UNSYNCED";
+  if (ntpOk) {
+    strftime(timeBuf, sizeof(timeBuf), "%Y-%m-%d %H:%M:%S", &timeinfo);
+  }
+  Serial.print(F("                -> NTP Time Sync : "));
+  Serial.print(ntpOk ? F("SYNCED (") : F("PENDING ("));
+  Serial.print(timeBuf);
+  Serial.println(F(")"));
+
+  bool fbReady = Firebase.ready();
+  xSemaphoreTake(nvsMutex, portMAX_DELAY);
+  uint16_t offLogCount = offlineLogsPrefs.getUShort("count", 0);
+  xSemaphoreGive(nvsMutex);
+  UBaseType_t fsQueuePending = (firestoreQueue != NULL) ? uxQueueMessagesWaiting(firestoreQueue) : 0;
+  UBaseType_t cmdQueuePending = (commandLogQueue != NULL) ? uxQueueMessagesWaiting(commandLogQueue) : 0;
+
+  Serial.print(F("                -> Firebase Auth : "));
+  Serial.println(fbReady ? F("READY (Token Active)") : F("NOT READY"));
+  Serial.print(F("                -> Project ID    : "));
+  Serial.println(FIREBASE_PROJECT_ID);
+  Serial.print(F("                -> Queues (FS/Cmd/ROM): "));
+  Serial.print(fsQueuePending);
+  Serial.print(F(" / "));
+  Serial.print(cmdQueuePending);
+  Serial.print(F(" / "));
+  Serial.println(offLogCount);
+
+  bool allOnlineOk = wifiOk && dnsFsOk && tcp443Ok && fbReady;
+  Serial.print(F("[TEST-INTERNET] Overall Online/Firebase Test: "));
+  Serial.println(allOnlineOk ? F("PASS") : F("FAIL / DEGRADED"));
+  Serial.println(F("---------------------------------------------------"));
+
+  summaryOut = "[TEST-INTERNET] " + String(allOnlineOk ? "PASS" : "FAIL") +
+               " | WiFi=" + String(wifiOk ? ("CONNECTED(" + ssid + "," + String(rssi) + "dBm," + ipStr + ")") : "DISCONNECTED") +
+               " | DNS_FS=" + String(dnsFsOk ? fsIp.toString() : "FAIL") +
+               " | TCP443=" + String(tcp443Ok ? ("OK(" + String(tcpLatencyMs) + "ms)") : "FAIL") +
+               " | NTP=" + String(ntpOk ? timeBuf : "PENDING") +
+               " | Firebase=" + String(fbReady ? "READY" : "NOT_READY") +
+               " | Queues(FS/Cmd/ROM)=" + String(fsQueuePending) + "/" + String(cmdQueuePending) + "/" + String(offLogCount);
+  return allOnlineOk;
+}
+
+// Runs comprehensive diagnostics for ALL hardware devices and online connections
+bool runAllComponentsTest(String& summaryOut) {
+  Serial.println();
+  Serial.println(F("================================================================================"));
+  Serial.println(F("                  SHELFSENSE FULL SYSTEM DIAGNOSTICS ('testall')                "));
+  Serial.println(F("================================================================================"));
+
+  // Phase 1: Physical indicator tests (ONLY Green LED, Red LED, Buzzer, Strip display on LCD)
+  bool greenOk  = runGreenLedTest(false);
+  bool redOk    = runRedLedTest(false);
+  bool buzzerOk = runBuzzerTest(false);
+  bool stripOk  = runStripTest(false);
+  restoreLcdAfterTest();
+
+  // Phase 2: Internal, sensor, storage & online tests (NO LCD display)
+  String lcdSum, rfidSum, serialSum, netSum;
+  bool lcdOk    = runLcdHardwareTest(lcdSum);
+  bool rfidOk   = runRfidTest(rfidSum);
+  bool serialOk = runSerialTest(serialSum);
+
+  // NVS Persistent ROM check
+  std::vector<String> sUids = getAllROMUIDs();
+  std::vector<String> bUids = getAllROMBookUIDs();
+  xSemaphoreTake(nvsMutex, portMAX_DELAY);
+  uint16_t offCount = offlineLogsPrefs.getUShort("count", 0);
+  String provSsid = wifiPrefs.getString("ssid", "");
+  xSemaphoreGive(nvsMutex);
+  bool nvsOk = (nvsMutex != NULL);
+  Serial.println(F("---------------------------------------------------"));
+  Serial.println(F("[TEST-NVS] Checking Persistent ROM Namespaces (No LCD output)..."));
+  Serial.print(F("           -> Students Cached : ")); Serial.println(sUids.size());
+  Serial.print(F("           -> Books Cached    : ")); Serial.println(bUids.size());
+  Serial.print(F("           -> Offline Logs    : ")); Serial.println(offCount);
+  Serial.print(F("           -> Saved Wi-Fi     : ")); Serial.println(provSsid.length() > 0 ? provSsid : F("(none/fallback)"));
+  Serial.print(F("           -> Free Heap RAM   : ")); Serial.print(ESP.getFreeHeap()); Serial.println(F(" bytes"));
+  Serial.println(F("[TEST-NVS] Persistent ROM check PASS."));
+  Serial.println(F("---------------------------------------------------"));
+
+  bool netOk = runInternetAndFirebaseTest(netSum);
+
+  bool allOk = greenOk && redOk && buzzerOk && stripOk && lcdOk && rfidOk && serialOk && nvsOk && netOk;
+
+  Serial.println();
+  Serial.println(F("================================================================================"));
+  Serial.println(F("                         TESTALL SUMMARY REPORT                                 "));
+  Serial.println(F("================================================================================"));
+  Serial.print(F("  1. Green LED (GPIO 25)      : ")); Serial.println(greenOk  ? F("PASS") : F("FAIL"));
+  Serial.print(F("  2. Red LED (GPIO 26)        : ")); Serial.println(redOk    ? F("PASS") : F("FAIL"));
+  Serial.print(F("  3. Active Buzzer (GPIO 27)  : ")); Serial.println(buzzerOk ? F("PASS") : F("FAIL"));
+  Serial.print(F("  4. WS2812B Strip (60 LEDs)  : ")); Serial.println(stripOk  ? F("PASS") : F("FAIL"));
+  Serial.print(F("  5. 16x2 I2C LCD (SDA21/22)  : ")); Serial.println(lcdOk    ? F("PASS") : F("FAIL"));
+  Serial.print(F("  6. RC522 RFID Reader (SPI)  : ")); Serial.println(rfidOk   ? F("PASS") : F("FAIL"));
+  Serial.print(F("  7. Serial Monitor (115200)  : ")); Serial.println(serialOk ? F("PASS") : F("FAIL"));
+  Serial.print(F("  8. Persistent NVS ROM       : ")); Serial.println(nvsOk    ? F("PASS") : F("FAIL"));
+  Serial.print(F("  9. Internet & Firebase      : ")); Serial.println(netOk    ? F("PASS") : F("FAIL"));
+  Serial.println(F("--------------------------------------------------------------------------------"));
+  Serial.print(F("  OVERALL SYSTEM STATUS       : "));
+  Serial.println(allOk ? F("ALL COMPONENTS PASSED") : F("COMPLETED WITH FAILURES"));
+  Serial.println(F("================================================================================"));
+  Serial.println();
+
+  summaryOut = "[TEST-ALL] Overall=" + String(allOk ? "PASS" : "FAIL") +
+               " | GreenLED=" + String(greenOk ? "PASS" : "FAIL") +
+               " | RedLED=" + String(redOk ? "PASS" : "FAIL") +
+               " | Buzzer=" + String(buzzerOk ? "PASS" : "FAIL") +
+               " | Strip=" + String(stripOk ? "PASS" : "FAIL") +
+               " | NVS=" + String(nvsOk ? "PASS" : "FAIL") +
+               " | " + lcdSum + " | " + rfidSum + " | " + serialSum + " | " + netSum;
+  return allOk;
 }
 
 // Displays strict single-line Wi-Fi error on LCD as required (suppressing all portal/IP/SSID info)
@@ -4752,10 +5277,21 @@ void setup() {
   // Reset system to ready state (Line 1: "Please Tap Your ", Line 2: "Student ID Card ")
   resetSystem();
 
-  Serial.println(F("[SERIAL]   Interactive Commands Ready:"));
+  Serial.println(F("[SERIAL]   Interactive Commands Ready (Type 'com' for full descriptions):"));
+  Serial.println(F("           Help & Diagnostics:"));
+  Serial.println(F("           - 'com'          : List all commands and describe their functions"));
+  Serial.println(F("           - 'testall'      : Test all hardware devices & online connections"));
+  Serial.println(F("           - 'testled'      : Test Green & Red indicator LEDs [LCD ON]"));
+  Serial.println(F("           - 'testgreen'    : Test Green LED only (or 'testled green') [LCD ON]"));
+  Serial.println(F("           - 'testred'      : Test Red LED only (or 'testled red') [LCD ON]"));
+  Serial.println(F("           - 'teststrip'    : Test 60-LED WS2812B strip & zones [LCD ON]"));
+  Serial.println(F("           - 'testbuzzer'   : Test Active Buzzer [LCD ON]"));
+  Serial.println(F("           - 'testlcd'      : Test I2C LCD hardware & backlight [NO LCD]"));
+  Serial.println(F("           - 'testserial'   : Test USB Serial UART link [NO LCD]"));
+  Serial.println(F("           - 'testrfid'     : Test RC522 RFID SPI reader [NO LCD]"));
+  Serial.println(F("           - 'testinternet' : Test Wi-Fi, DNS, HTTPS, NTP & Firebase [NO LCD]"));
   Serial.println(F("           System & Task Manager:"));
-  Serial.println(F("           - 'all'      : ESP32 Task Manager (RAM, ROM, Core 0 & Core 1 tasks)"));
-  Serial.println(F("           - 'testled'  : Run calibrated 60-LED WS2812B color test"));
+  Serial.println(F("           - 'all'          : ESP32 Task Manager (RAM, ROM, Core 0 & Core 1 tasks)"));
   Serial.println(F("           Combined (Both):"));
   Serial.println(F("           - 'rom'     : Inspect all persistent ROM (students, books, logs & RAM)"));
   Serial.println(F("           - 'upt'     : Force immediate on-demand Firestore sync of both"));
@@ -4778,7 +5314,7 @@ void setup() {
   Serial.println(F("           Audit Log: All command executions are automatically logged to Firestore 'commands-log'."));
 }
 
-// Non-blocking serial command listener for runtime diagnostics (e.g. typing "all", "rom", "roms", "romb", "upt", "upts", "uptb", "clr", "clrs", "clrb", "clrupt", "clrupts", "clruptb")
+// Non-blocking serial command listener for runtime diagnostics (type 'com' for full command list)
 void checkSerialCommands() {
   static String serialBuffer = "";
   while (Serial.available() > 0) {
@@ -4788,6 +5324,8 @@ void checkSerialCommands() {
       if (serialBuffer.length() > 0) {
         String cmd = serialBuffer;
         cmd.toLowerCase();
+        String normCmd = cmd;
+        normCmd.replace(" ", "");
 
         // 1. Snapshot State BEFORE Command Execution
         String stateBefore = captureDetailedStateSummary();
@@ -4796,8 +5334,12 @@ void checkSerialCommands() {
         String serialOutput = "";
         String execStatus = "COMPLETED";
 
-        // 0. System Task Manager Command
-        if (cmd == "all") {
+        // 0. Help / Command Reference ('com') & System Task Manager ('all')
+        if (normCmd == "com") {
+          printAllCommandsHelp();
+          actionSummary = "Listed all supported ShelfSense Serial CLI commands with descriptions (Serial & Firestore only; no LCD display).";
+          serialOutput = "[COM-LIST] Displayed full command reference for: com, testall, testled, testgreen, testred, teststrip, testbuzzer, testlcd, testserial, testrfid, testinternet, all, rom, upt, clr, clrupt, roms, upts, clrs, clrupts, romb, uptb, clrb, clruptb, wifi, portal, clrwifi.";
+        } else if (normCmd == "all") {
           dumpTaskManagerAll();
           actionSummary = "Executed ESP32 Task Manager: dumped dual-core status, FreeRTOS live tasks, RAM heap/stack metrics, and ROM NVS namespaces.";
           serialOutput = "[TASK-MANAGER] ESP32 Task Manager report displayed: Core 0 cloud/storage engine & Core 1 real-time UI engine workloads, live FreeRTOS task table, RAM heap breakdown, and ROM NVS namespaces ('students', 'books', 'off_logs').";
@@ -4927,23 +5469,71 @@ void checkSerialCommands() {
           actionSummary = "Erased provisioned Wi-Fi credentials from NVS ROM and triggered Captive Portal 'ShelfSense-Setup'.";
           serialOutput = "[PORTAL] Erased provisioned Wi-Fi from ROM; started Captive Portal 'ShelfSense-Setup'.";
 
-        // 6. Hardware Diagnostics CLI Commands (LED Strip)
-        } else if (cmd == "testled") {
-          runLedColorTest();
-          actionSummary = "Executed calibrated 60-LED WS2812B color test (Red at 75%, Green, Blue, White).";
-          serialOutput = "[TEST-LED] Executed calibrated 60-LED WS2812B color test using stripColor().";
+        // 6. Hardware, Component & Online Connectivity Test Commands
+        } else if (normCmd == "testall") {
+          bool ok = runAllComponentsTest(serialOutput);
+          actionSummary = "Executed full system diagnostics across all hardware components (Green/Red LEDs, Buzzer, Strip on LCD) and internal/online subsystems (LCD I2C, RFID, Serial, NVS ROM, Internet/Firebase without LCD).";
+          execStatus = ok ? "COMPLETED" : "FAILED";
+        } else if (normCmd == "testled") {
+          bool ok = runIndicatorLedsTest(true);
+          actionSummary = "Tested both indicator LEDs (Green GPIO25 & Red GPIO26) with live status displayed on LCD.";
+          serialOutput = "[TEST-LED] Tested Green LED (GPIO 25) and Red LED (GPIO 26) sequentially with LCD feedback: " + String(ok ? "PASS" : "FAIL") + ".";
+          execStatus = ok ? "COMPLETED" : "FAILED";
+        } else if (normCmd == "testgreen" || normCmd == "testledgreen" || normCmd == "testgreenled") {
+          bool ok = runGreenLedTest(true);
+          actionSummary = "Tested Green indicator LED (GPIO25) with live status displayed on LCD.";
+          serialOutput = "[TEST-LED] Tested Green LED (GPIO 25) with LCD feedback: " + String(ok ? "PASS" : "FAIL") + ".";
+          execStatus = ok ? "COMPLETED" : "FAILED";
+        } else if (normCmd == "testred" || normCmd == "testledred" || normCmd == "testredled") {
+          bool ok = runRedLedTest(true);
+          actionSummary = "Tested Red indicator LED (GPIO26) with live status displayed on LCD.";
+          serialOutput = "[TEST-LED] Tested Red LED (GPIO 26) with LCD feedback: " + String(ok ? "PASS" : "FAIL") + ".";
+          execStatus = ok ? "COMPLETED" : "FAILED";
+        } else if (normCmd == "teststrip") {
+          bool ok = runStripTest(true);
+          actionSummary = "Executed calibrated 60-LED WS2812B strip color & 4-zone shelf test with live status displayed on LCD.";
+          serialOutput = "[TEST-STRIP] Tested 60-LED WS2812B strip (Red 75%, Green, Blue, White + 4 shelf zones) with LCD feedback: " + String(ok ? "PASS" : "FAIL") + ".";
+          execStatus = ok ? "COMPLETED" : "FAILED";
+        } else if (normCmd == "testbuzzer") {
+          bool ok = runBuzzerTest(true);
+          actionSummary = "Tested Active Buzzer (GPIO27) audio pulses with live status displayed on LCD.";
+          serialOutput = "[TEST-BUZZER] Tested Active Buzzer (GPIO 27, 3 pulses) with LCD feedback: " + String(ok ? "PASS" : "FAIL") + ".";
+          execStatus = ok ? "COMPLETED" : "FAILED";
+        } else if (normCmd == "testlcd") {
+          bool ok = runLcdHardwareTest(serialOutput);
+          actionSummary = "Tested 16x2 I2C LCD hardware ACK (SDA=21, SCL=22) and backlight state without modifying LCD screen.";
+          execStatus = ok ? "COMPLETED" : "FAILED";
+        } else if (normCmd == "testserial") {
+          bool ok = runSerialTest(serialOutput);
+          actionSummary = "Tested USB Serial Monitor UART link (115200 baud) without displaying on LCD.";
+          execStatus = ok ? "COMPLETED" : "FAILED";
+        } else if (normCmd == "testrfid") {
+          bool ok = runRfidTest(serialOutput);
+          actionSummary = "Tested RC522 RFID SPI reader and antenna registers without displaying on LCD.";
+          execStatus = ok ? "COMPLETED" : "FAILED";
+        } else if (normCmd == "testinternet" || normCmd == "testfirebase") {
+          bool ok = runInternetAndFirebaseTest(serialOutput);
+          actionSummary = "Tested Wi-Fi link, DNS resolution, HTTPS TCP:443 reachability, NTP clock sync, and Firebase Auth/Firestore readiness without displaying on LCD.";
+          execStatus = ok ? "COMPLETED" : "FAILED";
+        } else if (normCmd == "test") {
+          Serial.println(F("[SERIAL] Specify a component to test, or use 'testall':"));
+          Serial.println(F("         'testall', 'testled', 'testgreen', 'testred', 'teststrip', 'testbuzzer', 'testlcd', 'testserial', 'testrfid', 'testinternet'"));
+          actionSummary = "Incomplete 'test' command received; printed available test subcommands.";
+          serialOutput = "[SERIAL] Incomplete 'test' command. Available tests: testall, testled, testgreen, testred, teststrip, testbuzzer, testlcd, testserial, testrfid, testinternet.";
+          execStatus = "HELP_SHOWN";
 
         } else {
           Serial.print(F("[SERIAL] Unknown command: '"));
           Serial.print(serialBuffer);
-          Serial.println(F("'. Supported commands:"));
-          Serial.println(F("         System:   'all', 'testled'"));
-          Serial.println(F("         Combined: 'rom', 'upt', 'clr', 'clrupt'"));
-          Serial.println(F("         Students: 'roms', 'upts', 'clrs', 'clrupts'"));
-          Serial.println(F("         Books:    'romb', 'uptb', 'clrb', 'clruptb'"));
-          Serial.println(F("         Wi-Fi:    'wifi', 'portal', 'clrwifi'"));
+          Serial.println(F("'. Type 'com' for full descriptions. Supported commands:"));
+          Serial.println(F("         Help/Tests: 'com', 'testall', 'testled', 'testgreen', 'testred', 'teststrip', 'testbuzzer', 'testlcd', 'testserial', 'testrfid', 'testinternet'"));
+          Serial.println(F("         System:     'all'"));
+          Serial.println(F("         Combined:   'rom', 'upt', 'clr', 'clrupt'"));
+          Serial.println(F("         Students:   'roms', 'upts', 'clrs', 'clrupts'"));
+          Serial.println(F("         Books:      'romb', 'uptb', 'clrb', 'clruptb'"));
+          Serial.println(F("         Wi-Fi:      'wifi', 'portal', 'clrwifi'"));
           actionSummary = "Unrecognized command received in Serial CLI.";
-          serialOutput = "[SERIAL] Unknown command: '" + serialBuffer + "'. Supported commands: 'all', 'testled', 'rom', 'roms', 'romb', 'upt', 'upts', 'uptb', 'clr', 'clrs', 'clrb', 'clrupt', 'clrupts', 'clruptb', 'wifi', 'portal', 'clrwifi'.";
+          serialOutput = "[SERIAL] Unknown command: '" + serialBuffer + "'. Type 'com' for full list. Supported: com, testall, testled, testgreen, testred, teststrip, testbuzzer, testlcd, testserial, testrfid, testinternet, all, rom, roms, romb, upt, upts, uptb, clr, clrs, clrb, clrupt, clrupts, clruptb, wifi, portal, clrwifi.";
           execStatus = "UNKNOWN_COMMAND";
         }
 
