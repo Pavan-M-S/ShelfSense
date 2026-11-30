@@ -112,6 +112,8 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WiFiManager.h>
+#include <WebServer.h>
+#include <ESPmDNS.h>
 #include <time.h>
 #include <SPI.h>
 #include <MFRC522.h>
@@ -186,6 +188,9 @@ inline esp_err_t esp_task_wdt_init(uint32_t timeout_sec, bool panic) {
 // Baud Rate for USB Serial Debugging
 #define SERIAL_BAUD         115200
 
+// Local LAN Web Dashboard Port (accessible by any device on the same Wi-Fi, with or without internet)
+const uint16_t DASHBOARD_PORT = 8080;
+
 // Google Cloud Firestore Collection Names (credentials defined in include/secrets.h)
 #define FIRESTORE_COLLECTION          "library_logs"
 #define FIRESTORE_COMMANDS_COLLECTION "commands-log"
@@ -226,6 +231,37 @@ Preferences wifiPrefs; // Persistent NVS namespace "wifi_cred" for custom provis
 
 // WiFiManager instance for Wi-Fi provisioning via Captive Portal
 WiFiManager wm;
+
+// Local LAN Web Dashboard server instance on configurable DASHBOARD_PORT
+WebServer dashboardServer(DASHBOARD_PORT);
+bool dashboardServerStarted = false;
+bool mdnsStarted = false;
+
+// Live hardware & sensor mirror state for Local LAN Dashboard
+char lastLcdLine1[64] = "Booting...";
+char lastLcdLine2[64] = "";
+int activeLedZone = -1;
+char lastRfidUID[32] = "None";
+char lastRfidEvent[64] = "Waiting for scan";
+bool cachedLcdI2cOk = false;
+uint8_t cachedLcdI2cAddr = LCD_I2C_ADDR;
+
+// Thread-safe circular log buffer for Live Dashboard
+#define MAX_DASHBOARD_LOGS 40
+struct DashboardLogEntry {
+  uint32_t seq;
+  char time[20];
+  char cat[12];
+  char tag[16];
+  char msg[128];
+};
+DashboardLogEntry dashLogs[MAX_DASHBOARD_LOGS];
+size_t dashLogHead = 0;
+size_t dashLogCount = 0;
+uint32_t dashLogSeq = 0;
+portMUX_TYPE dashLogMux = portMUX_INITIALIZER_UNLOCKED;
+
+void addDashboardLog(const char* category, const char* tag, const char* message);
 
 // Captive Portal runtime state variables
 volatile bool captivePortalRunning = false;
@@ -373,44 +409,87 @@ const char* getStateName(SystemState state) {
   }
 }
 
+// Thread-safe circular logger for the Local LAN Dashboard
+void addDashboardLog(const char* category, const char* tag, const char* message) {
+  char tBuf[20];
+  struct tm timeinfo;
+  if (getLocalTime(&timeinfo, 0)) {
+    strftime(tBuf, sizeof(tBuf), "%H:%M:%S", &timeinfo);
+  } else {
+    unsigned long sec = millis() / 1000;
+    snprintf(tBuf, sizeof(tBuf), "+%02lu:%02lu:%02lu", (sec / 3600) % 24, (sec / 60) % 60, sec % 60);
+  }
+
+  portENTER_CRITICAL(&dashLogMux);
+  dashLogSeq++;
+  DashboardLogEntry& e = dashLogs[dashLogHead];
+  e.seq = dashLogSeq;
+  strncpy(e.time, tBuf, sizeof(e.time) - 1);
+  e.time[sizeof(e.time) - 1] = '\0';
+  strncpy(e.cat, category ? category : "SYSTEM", sizeof(e.cat) - 1);
+  e.cat[sizeof(e.cat) - 1] = '\0';
+  strncpy(e.tag, tag ? tag : "INFO", sizeof(e.tag) - 1);
+  e.tag[sizeof(e.tag) - 1] = '\0';
+  strncpy(e.msg, message ? message : "", sizeof(e.msg) - 1);
+  e.msg[sizeof(e.msg) - 1] = '\0';
+
+  dashLogHead = (dashLogHead + 1) % MAX_DASHBOARD_LOGS;
+  if (dashLogCount < MAX_DASHBOARD_LOGS) {
+    dashLogCount++;
+  }
+  portEXIT_CRITICAL(&dashLogMux);
+}
+
 // Log general informational messages
 void logInfo(const __FlashStringHelper* message) {
   Serial.print(F("[INFO]     "));
   Serial.println(message);
+  String s(message);
+  addDashboardLog("SYSTEM", "INFO", s.c_str());
 }
 void logInfo(const char* message) {
   Serial.print(F("[INFO]     "));
   Serial.println(message);
+  addDashboardLog("SYSTEM", "INFO", message);
 }
 
 // Log success events
 void logSuccess(const __FlashStringHelper* message) {
   Serial.print(F("[SUCCESS]  "));
   Serial.println(message);
+  String s(message);
+  addDashboardLog("SYSTEM", "SUCCESS", s.c_str());
 }
 void logSuccess(const char* message) {
   Serial.print(F("[SUCCESS]  "));
   Serial.println(message);
+  addDashboardLog("SYSTEM", "SUCCESS", message);
 }
 
 // Log warning messages
 void logWarn(const __FlashStringHelper* message) {
   Serial.print(F("[WARN]     "));
   Serial.println(message);
+  String s(message);
+  addDashboardLog("SYSTEM", "WARN", s.c_str());
 }
 void logWarn(const char* message) {
   Serial.print(F("[WARN]     "));
   Serial.println(message);
+  addDashboardLog("SYSTEM", "WARN", message);
 }
 
 // Log error events
 void logError(const __FlashStringHelper* message) {
   Serial.print(F("[ERROR]    "));
   Serial.println(message);
+  String s(message);
+  addDashboardLog("ERROR", "ERROR", s.c_str());
 }
 void logError(const char* message) {
   Serial.print(F("[ERROR]    "));
   Serial.println(message);
+  addDashboardLog("ERROR", "ERROR", message);
 }
 
 // Log state machine transitions
@@ -420,6 +499,9 @@ void logStateTransition(SystemState fromState, SystemState toState) {
   Serial.print(getStateName(fromState));
   Serial.print(F(" -> "));
   Serial.println(getStateName(toState));
+  char msg[96];
+  snprintf(msg, sizeof(msg), "State: %s -> %s", getStateName(fromState), getStateName(toState));
+  addDashboardLog("SYSTEM", "STATE", msg);
 }
 
 // =========================================================================================
@@ -505,6 +587,15 @@ void queueFirestoreLog(const char* eventType,
   if (xQueueSend(firestoreQueue, &logEvent, 0) != pdTRUE) {
     Serial.println(F("[FIREBASE] WARN: Background queue full! Dropping oldest log event."));
   }
+
+  char dashMsg[128];
+  snprintf(dashMsg, sizeof(dashMsg), "%s | Student:%s | Book:%s",
+           logEvent.eventType,
+           logEvent.studentName[0] ? logEvent.studentName : "-",
+           logEvent.bookTitle[0] ? logEvent.bookTitle : "-");
+  addDashboardLog("RFID", logEvent.eventType, dashMsg);
+  strncpy(lastRfidEvent, dashMsg, sizeof(lastRfidEvent) - 1);
+  lastRfidEvent[sizeof(lastRfidEvent) - 1] = '\0';
 }
 
 // Structure representing cached student record in ROM (Preferences NVS)
@@ -1187,9 +1278,11 @@ void onWiFiEvent(WiFiEvent_t event) {
       Serial.print(F(" | RSSI: "));
       Serial.print(WiFi.RSSI());
       Serial.println(F(" dBm"));
+      addDashboardLog("CLOUD", "WIFI", ("Connected to " + WiFi.SSID() + " @ " + WiFi.localIP().toString()).c_str());
       break;
     case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
       Serial.println(F("[WIFI]     Disconnected from Wi-Fi! Auto-reconnecting in background..."));
+      addDashboardLog("CLOUD", "WIFI", "Disconnected from Wi-Fi; auto-reconnecting");
       break;
     case ARDUINO_EVENT_WIFI_AP_START:
       Serial.println(F("[PORTAL]   Captive Portal SoftAP started: 'ShelfSense-Setup'"));
@@ -1221,6 +1314,10 @@ void wakeLcdBacklight() {
 // Displays a message on the LCD and mirrors it to the Serial Monitor
 void showMessage(const char* line1, const char* line2 = "") {
   wakeLcdBacklight();
+  strncpy(lastLcdLine1, line1 ? line1 : "", sizeof(lastLcdLine1) - 1);
+  lastLcdLine1[sizeof(lastLcdLine1) - 1] = '\0';
+  strncpy(lastLcdLine2, (line2 != nullptr) ? line2 : "", sizeof(lastLcdLine2) - 1);
+  lastLcdLine2[sizeof(lastLcdLine2) - 1] = '\0';
   lcd.clear();
   lcd.setCursor(0, 0);
 
@@ -1248,6 +1345,10 @@ void showMessage(const char* line1, const char* line2 = "") {
 // Scrolls line 1 smoothly from right to left so that the ENTIRE text is visible, regardless of length
 void showMessageWithScroll(const char* line1, const char* line2 = "", int defaultSpeedMs = 180, int staticDurationMs = 2500) {
   wakeLcdBacklight();
+  strncpy(lastLcdLine1, line1 ? line1 : "", sizeof(lastLcdLine1) - 1);
+  lastLcdLine1[sizeof(lastLcdLine1) - 1] = '\0';
+  strncpy(lastLcdLine2, (line2 != nullptr) ? line2 : "", sizeof(lastLcdLine2) - 1);
+  lastLcdLine2[sizeof(lastLcdLine2) - 1] = '\0';
   Serial.print(F("[LCD]      Line 1: \""));
   Serial.print(line1);
   Serial.print(F("\""));
@@ -1323,6 +1424,7 @@ uint32_t stripColor(uint8_t r, uint8_t g, uint8_t b) {
 
 // Turns off all 60 LEDs on the WS2812B strip
 void clearLedStrip() {
+  activeLedZone = -1;
   strip.clear();
   strip.show();
 }
@@ -1364,6 +1466,7 @@ void highlightShelfZone(int zoneIndex, uint32_t color, bool clearOthers) {
     strip.clear();
   }
   if (zoneIndex >= 0 && zoneIndex < (int)NUM_SHELF_ZONES) {
+    activeLedZone = zoneIndex;
     uint16_t startIdx = shelfZones[zoneIndex].startLed;
     uint16_t endIdx   = shelfZones[zoneIndex].endLed;
     if (endIdx >= NUM_LEDS) endIdx = NUM_LEDS - 1;
@@ -1379,6 +1482,10 @@ void displayBookLocationGuidance(const char* title, uint8_t shelf, uint8_t rack)
   wakeLcdBacklight();
   char locationLine[24];
   snprintf(locationLine, sizeof(locationLine), "Shelf:%u  Rack:%u", (unsigned int)shelf, (unsigned int)rack);
+  strncpy(lastLcdLine1, title ? title : "", sizeof(lastLcdLine1) - 1);
+  lastLcdLine1[sizeof(lastLcdLine1) - 1] = '\0';
+  strncpy(lastLcdLine2, locationLine, sizeof(lastLcdLine2) - 1);
+  lastLcdLine2[sizeof(lastLcdLine2) - 1] = '\0';
 
   Serial.print(F("[LCD]      Book Title: \""));
   Serial.print(title);
@@ -1947,6 +2054,10 @@ bool runAllComponentsTest(String& summaryOut) {
 // Displays strict single-line Wi-Fi error on LCD as required (suppressing all portal/IP/SSID info)
 void showWiFiConnectionErrorLCD() {
   wakeLcdBacklight();
+  strncpy(lastLcdLine1, "wifi connection ", sizeof(lastLcdLine1) - 1);
+  lastLcdLine1[sizeof(lastLcdLine1) - 1] = '\0';
+  strncpy(lastLcdLine2, "     error      ", sizeof(lastLcdLine2) - 1);
+  lastLcdLine2[sizeof(lastLcdLine2) - 1] = '\0';
   lcd.clear();
   lcd.setCursor(0, 0);
   lcd.print("wifi connection ");
@@ -2826,6 +2937,396 @@ void initWiFiConnection() {
   }
 }
 
+// =========================================================================================
+// LOCAL LAN WEB DASHBOARD (Works with or without Internet on DASHBOARD_PORT)
+// =========================================================================================
+
+String jsonEscape(const char* src) {
+  if (!src) return "";
+  String out;
+  out.reserve(strlen(src) + 8);
+  for (const char* p = src; *p; p++) {
+    char c = *p;
+    if (c == '\"') out += "\\\"";
+    else if (c == '\\') out += "\\\\";
+    else if (c == '\n') out += "\\n";
+    else if (c == '\r') out += "\\r";
+    else if (c == '\t') out += "\\t";
+    else if ((uint8_t)c >= 0x20) out += c;
+  }
+  return out;
+}
+
+const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ShelfSense Live Dashboard</title>
+<style>
+:root{--bg:#060913;--card:rgba(15,23,42,.86);--border:rgba(148,163,184,.14);--text:#f1f5f9;--muted:#94a3b8;--accent:#6366f1;--cyan:#06b6d4;--ok:#10b981;--warn:#f59e0b;--err:#ef4444}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:radial-gradient(circle at 15% 0%,#1e1b4b 0%,#060913 55%,#020617 100%);color:var(--text);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;min-height:100vh;padding:18px}
+.wrap{max-width:1280px;margin:0 auto}
+.topbar{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;background:var(--card);border:1px solid var(--border);border-radius:18px;padding:16px 20px;margin-bottom:18px;backdrop-filter:blur(16px)}
+.brand{display:flex;align-items:center;gap:12px}
+.logo{width:42px;height:42px;border-radius:12px;background:linear-gradient(135deg,var(--accent),var(--cyan));display:flex;align-items:center;justify-content:center;font-weight:800;font-size:1.1rem;box-shadow:0 8px 20px -4px rgba(99,102,241,.5)}
+.brand h1{font-size:1.25rem;font-weight:800;letter-spacing:-.3px}
+.brand small{color:var(--muted);font-size:.78rem;display:block}
+.pills{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.pill{padding:6px 12px;border-radius:999px;font-size:.76rem;font-weight:700;border:1px solid var(--border);background:rgba(255,255,255,.04);display:inline-flex;align-items:center;gap:6px}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 8px var(--ok)}
+.dot.off{background:var(--err);box-shadow:0 0 8px var(--err)}
+.dot.warn{background:var(--warn);box-shadow:0 0 8px var(--warn)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:16px;margin-bottom:18px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:18px;padding:18px;backdrop-filter:blur(16px)}
+.card h2{font-size:.82rem;text-transform:uppercase;letter-spacing:.9px;color:var(--muted);margin-bottom:14px;display:flex;justify-content:space-between;align-items:center}
+.lcd-box{background:linear-gradient(180deg,#0f3b24 0%,#082817 100%);border:3px solid #1e293b;border-radius:12px;padding:14px 16px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:#86efac;text-shadow:0 0 8px rgba(134,239,172,.45);box-shadow:inset 0 2px 12px rgba(0,0,0,.6)}
+.lcd-box.dim{opacity:.45;filter:grayscale(.4)}
+.lcd-line{font-size:1.05rem;line-height:1.5;min-height:1.5em;white-space:pre;overflow:hidden;text-overflow:ellipsis}
+.kv{display:flex;justify-content:space-between;padding:7px 0;border-bottom:1px solid rgba(148,163,184,.08);font-size:.86rem}
+.kv:last-child{border-bottom:none}
+.kv span:first-child{color:var(--muted)}
+.kv span:last-child{font-weight:600;text-align:right}
+.badge{padding:2px 9px;border-radius:999px;font-size:.72rem;font-weight:700}
+.b-ok{background:rgba(16,185,129,.16);color:#34d399;border:1px solid rgba(16,185,129,.35)}
+.b-err{background:rgba(239,68,68,.16);color:#f87171;border:1px solid rgba(239,68,68,.35)}
+.b-warn{background:rgba(245,158,11,.16);color:#fbbf24;border:1px solid rgba(245,158,11,.35)}
+.b-info{background:rgba(99,102,241,.18);color:#a5b4fc;border:1px solid rgba(99,102,241,.35)}
+.zones{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:10px}
+.zone{padding:10px 6px;border-radius:10px;text-align:center;font-size:.75rem;border:1px solid var(--border);background:rgba(255,255,255,.03)}
+.zone.active{background:rgba(16,185,129,.22);border-color:#10b981;color:#6ee7b7;box-shadow:0 0 16px rgba(16,185,129,.35)}
+.logs-card{background:var(--card);border:1px solid var(--border);border-radius:18px;padding:18px}
+.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-bottom:12px}
+.filters{display:flex;flex-wrap:wrap;gap:6px}
+.fbtn{background:rgba(255,255,255,.05);border:1px solid var(--border);color:var(--muted);padding:5px 11px;border-radius:999px;font-size:.75rem;font-weight:700;cursor:pointer}
+.fbtn.active{background:var(--accent);color:#fff;border-color:var(--accent)}
+.loglist{max-height:340px;overflow-y:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.8rem;border:1px solid var(--border);border-radius:12px;background:rgba(2,6,23,.7)}
+.logrow{display:grid;grid-template-columns:72px 74px 78px 1fr;gap:8px;padding:7px 12px;border-bottom:1px solid rgba(148,163,184,.07);align-items:center}
+.logrow:last-child{border-bottom:none}
+.ltime{color:#64748b}.lcat{font-weight:700}.ltag{color:var(--cyan)}.lmsg{color:#e2e8f0;word-break:break-word}
+@media(max-width:640px){.logrow{grid-template-columns:62px 64px 1fr}.ltag{display:none}}
+</style></head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <div class="brand">
+      <div class="logo">SS</div>
+      <div>
+        <h1>ShelfSense Live Dashboard</h1>
+        <small id="subInfo">Connecting to ESP32...</small>
+      </div>
+    </div>
+    <div class="pills">
+      <span class="pill"><span class="dot" id="lanDot"></span><span id="lanTxt">LAN Live</span></span>
+      <span class="pill"><span class="dot" id="fbDot"></span><span id="fbTxt">Cloud: --</span></span>
+      <span class="pill" id="clockPill">--:--:--</span>
+      <span class="pill" id="uptimePill">Uptime: --</span>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>16x2 I2C LCD Live Mirror <span class="badge b-info" id="lcdStateBadge">--</span></h2>
+      <div class="lcd-box" id="lcdBox">
+        <div class="lcd-line" id="lcd1">ShelfSense</div>
+        <div class="lcd-line" id="lcd2">Loading...</div>
+      </div>
+      <div style="margin-top:12px">
+        <div class="kv"><span>I2C Bus</span><span id="lcdI2c">--</span></div>
+        <div class="kv"><span>Backlight</span><span id="lcdBl">--</span></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>System &amp; Active Session <span class="badge b-info" id="fsmBadge">--</span></h2>
+      <div class="kv"><span>Operating Mode</span><span id="sysMode">--</span></div>
+      <div class="kv"><span>Active Student</span><span id="stuName">None</span></div>
+      <div class="kv"><span>Student UID</span><span id="stuUid">--</span></div>
+      <div class="kv"><span>Login Time</span><span id="stuTime">--</span></div>
+      <div class="kv"><span>Book Scan Window</span><span id="sessTimer">--</span></div>
+      <div class="kv"><span>Free Heap / CPU</span><span id="memCpu">--</span></div>
+    </div>
+
+    <div class="card">
+      <h2>Sensors &amp; Indicators <span class="badge b-ok" id="rfidBadge">--</span></h2>
+      <div class="kv"><span>RC522 RFID (SPI)</span><span id="rfidInfo">--</span></div>
+      <div class="kv"><span>Last Card UID</span><span id="rfidLastUid">--</span></div>
+      <div class="kv"><span>Last RFID Event</span><span id="rfidLastEv">--</span></div>
+      <div class="kv"><span>Green LED (G25)</span><span id="gLed">--</span></div>
+      <div class="kv"><span>Red LED (G26)</span><span id="rLed">--</span></div>
+      <div class="kv"><span>Buzzer (G27)</span><span id="buz">--</span></div>
+    </div>
+
+    <div class="card">
+      <h2>WS2812B Strip &amp; Storage <span class="badge b-info" id="stripBadge">60 LEDs</span></h2>
+      <div class="zones" id="zonesBox">
+        <div class="zone" id="z0">Zone 1<br>S1 R1 (0-14)</div>
+        <div class="zone" id="z1">Zone 2<br>S2 R1 (15-29)</div>
+        <div class="zone" id="z2">Zone 3<br>S3 R1 (30-44)</div>
+        <div class="zone" id="z3">Zone 4<br>S4 R3 (45-59)</div>
+      </div>
+      <div style="margin-top:12px">
+        <div class="kv"><span>Wi-Fi SSID / RSSI</span><span id="wifiInfo">--</span></div>
+        <div class="kv"><span>Cached Students / Books</span><span id="romCounts">--</span></div>
+        <div class="kv"><span>Offline Logs / Queues</span><span id="qCounts">--</span></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="logs-card">
+    <div class="toolbar">
+      <div class="filters">
+        <button class="fbtn active" onclick="setFilter('ALL',this)">ALL</button>
+        <button class="fbtn" onclick="setFilter('RFID',this)">RFID</button>
+        <button class="fbtn" onclick="setFilter('SYSTEM',this)">SYSTEM</button>
+        <button class="fbtn" onclick="setFilter('CLOUD',this)">CLOUD</button>
+        <button class="fbtn" onclick="setFilter('COMMAND',this)">COMMANDS</button>
+        <button class="fbtn" onclick="setFilter('ERROR',this)">ERRORS</button>
+      </div>
+      <span style="color:var(--muted);font-size:.78rem" id="logMeta">Auto-refresh: 1.5s</span>
+    </div>
+    <div class="loglist" id="logList"><div class="logrow"><span class="lmsg">Waiting for telemetry...</span></div></div>
+  </div>
+</div>
+<script>
+let curFilter='ALL', lastData=null;
+function setFilter(f,btn){
+  curFilter=f;
+  document.querySelectorAll('.fbtn').forEach(b=>b.classList.remove('active'));
+  btn.classList.add('active');
+  if(lastData) renderLogs(lastData.logs);
+}
+function fmtUp(ms){
+  let s=Math.floor(ms/1000),d=Math.floor(s/86400);s%=86400;
+  let h=Math.floor(s/3600);s%=3600;let m=Math.floor(s/60);s%=60;
+  return (d?d+'d ':'')+String(h).padStart(2,'0')+'h '+String(m).padStart(2,'0')+'m '+String(s).padStart(2,'0')+'s';
+}
+function esc(t){return String(t||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
+function renderLogs(logs){
+  const box=document.getElementById('logList');
+  const filtered=(logs||[]).filter(l=>curFilter==='ALL'||l.cat===curFilter);
+  if(!filtered.length){box.innerHTML='<div class="logrow"><span class="lmsg">No logs in this category yet.</span></div>';return;}
+  box.innerHTML=filtered.map(l=>{
+    let c=l.cat==='ERROR'?'#f87171':(l.cat==='RFID'?'#34d399':(l.cat==='COMMAND'?'#fbbf24':'#a5b4fc'));
+    return `<div class="logrow"><span class="ltime">${esc(l.time)}</span><span class="lcat" style="color:${c}">${esc(l.cat)}</span><span class="ltag">${esc(l.tag)}</span><span class="lmsg">${esc(l.msg)}</span></div>`;
+  }).join('');
+}
+async function poll(){
+  try{
+    const r=await fetch('/api/status',{cache:'no-store'});
+    const d=await r.json();
+    lastData=d;
+    document.getElementById('lanDot').className='dot';
+    document.getElementById('lanTxt').textContent='LAN Live :'+d.system.port;
+    document.getElementById('subInfo').textContent=`${d.network.ip} • ${d.network.mac} • ${d.system.ntpSynced?'IST Time':'Uptime Clock'}`;
+    document.getElementById('clockPill').textContent=d.system.time;
+    document.getElementById('uptimePill').textContent='Up: '+fmtUp(d.system.uptimeMs);
+    const fbOn=d.network.firebaseReady;
+    document.getElementById('fbDot').className='dot '+(fbOn?'':'warn');
+    document.getElementById('fbTxt').textContent=fbOn?'Cloud: Online':'Cloud: Offline (Local Mode)';
+
+    document.getElementById('lcd1').textContent=d.lcd.line1||' ';
+    document.getElementById('lcd2').textContent=d.lcd.line2||' ';
+    document.getElementById('lcdBox').className='lcd-box'+(d.lcd.backlight?'':' dim');
+    document.getElementById('lcdI2c').textContent=d.lcd.i2cOk?('OK @ '+d.lcd.i2cAddr):'NOT FOUND';
+    document.getElementById('lcdBl').textContent=d.lcd.backlight?'ON':'OFF (Auto-dimmed)';
+    document.getElementById('lcdStateBadge').textContent=d.lcd.i2cOk?'I2C OK':'I2C ERR';
+
+    document.getElementById('fsmBadge').textContent=d.system.state;
+    document.getElementById('sysMode').textContent=d.system.restMode?'REST MODE':'NORMAL STANDBY';
+    document.getElementById('stuName').textContent=d.session.active?d.session.studentName:'None';
+    document.getElementById('stuUid').textContent=d.session.active?d.session.studentUID:'--';
+    document.getElementById('stuTime').textContent=d.session.active?d.session.loginTime:'--';
+    document.getElementById('sessTimer').textContent=d.session.active?(d.session.timeoutRemainSec+'s left'):'--';
+    document.getElementById('memCpu').textContent=Math.round(d.system.freeHeap/1024)+' KB / '+d.system.cpuMhz+' MHz';
+
+    const rf=d.sensors.rfid;
+    document.getElementById('rfidBadge').className='badge '+(rf.online?'b-ok':'b-err');
+    document.getElementById('rfidBadge').textContent=rf.online?'ONLINE':'OFFLINE';
+    document.getElementById('rfidInfo').textContent=`Ver ${rf.versionHex} • Ant ${rf.antennaOn?'ON':'OFF'}`;
+    document.getElementById('rfidLastUid').textContent=rf.lastUid;
+    document.getElementById('rfidLastEv').textContent=rf.lastEvent;
+    document.getElementById('gLed').textContent=d.sensors.greenLed.state?'HIGH (ON)':'LOW (OFF)';
+    document.getElementById('rLed').textContent=d.sensors.redLed.state?'HIGH (ON)':'LOW (OFF)';
+    document.getElementById('buz').textContent=d.sensors.buzzer.state?'ACTIVE':'IDLE';
+
+    const az=d.sensors.strip.activeZone;
+    document.getElementById('stripBadge').textContent=az>=0?('Zone '+(az+1)+' Lit'):'Idle (60 LEDs)';
+    for(let i=0;i<4;i++){
+      document.getElementById('z'+i).className='zone'+(i===az?' active':'');
+    }
+    document.getElementById('wifiInfo').textContent=`${d.network.ssid} (${d.network.rssi} dBm)`;
+    document.getElementById('romCounts').textContent=`${d.storage.studentsCount} Students / ${d.storage.booksCount} Books`;
+    document.getElementById('qCounts').textContent=`${d.storage.offlineLogsCount} ROM / Q:${d.storage.fsQueue}+${d.storage.cmdQueue}`;
+    renderLogs(d.logs);
+  }catch(e){
+    document.getElementById('lanDot').className='dot off';
+    document.getElementById('lanTxt').textContent='Reconnecting...';
+  }
+}
+poll();
+setInterval(poll,1500);
+</script>
+</body></html>)rawliteral";
+
+void handleDashboardRoot() {
+  dashboardServer.sendHeader(F("Cache-Control"), F("no-cache, no-store, must-revalidate"));
+  dashboardServer.send_P(200, "text/html", DASHBOARD_HTML);
+}
+
+void handleDashboardStatus() {
+  char nowBuf[32];
+  getCurrentTimestamp(nowBuf, sizeof(nowBuf));
+  struct tm ti;
+  bool ntpOk = getLocalTime(&ti, 0);
+
+  byte rfidVer = mfrc522.PCD_ReadRegister(MFRC522::VersionReg);
+  byte rfidTx  = mfrc522.PCD_ReadRegister(MFRC522::TxControlReg);
+  bool rfidOnline = (rfidVer != 0x00 && rfidVer != 0xFF);
+  char verHex[8], txHex[8], lcdAddrHex[8];
+  snprintf(verHex, sizeof(verHex), "0x%02X", rfidVer);
+  snprintf(txHex, sizeof(txHex), "0x%02X", rfidTx);
+  snprintf(lcdAddrHex, sizeof(lcdAddrHex), "0x%02X", cachedLcdI2cAddr);
+
+  uint16_t sCount = 0, bCount = 0, offCount = 0;
+  if (xSemaphoreTake(nvsMutex, pdMS_TO_TICKS(40)) == pdTRUE) {
+    offCount = offlineLogsPrefs.getUShort("count", 0);
+    xSemaphoreGive(nvsMutex);
+  }
+  sCount = (uint16_t)getAllROMUIDs().size();
+  bCount = (uint16_t)getAllROMBookUIDs().size();
+
+  int remSec = 0;
+  if (currentState == WAITING_FOR_BOOK && sessionStartTime > 0) {
+    unsigned long el = millis() - sessionStartTime;
+    remSec = (el < SESSION_TIMEOUT_MS) ? (int)((SESSION_TIMEOUT_MS - el) / 1000) : 0;
+  }
+
+  String json;
+  json.reserve(4096);
+  json += "{\"system\":{";
+  json += "\"uptimeMs\":" + String(millis());
+  json += ",\"cpuMhz\":" + String(getCpuFrequencyMhz());
+  json += ",\"freeHeap\":" + String(ESP.getFreeHeap());
+  json += ",\"minFreeHeap\":" + String(ESP.getMinFreeHeap());
+  json += ",\"state\":\"" + String(getStateName(currentState)) + "\"";
+  json += ",\"restMode\":" + String(systemRestMode ? "true" : "false");
+  json += ",\"time\":\"" + jsonEscape(nowBuf) + "\"";
+  json += ",\"ntpSynced\":" + String(ntpOk ? "true" : "false");
+  json += ",\"port\":" + String(DASHBOARD_PORT);
+
+  json += "},\"session\":{";
+  json += "\"active\":" + String(currentState == WAITING_FOR_BOOK ? "true" : "false");
+  json += ",\"studentName\":\"" + jsonEscape(activeStudentName) + "\"";
+  json += ",\"studentUID\":\"" + jsonEscape(activeStudentUID) + "\"";
+  json += ",\"loginTime\":\"" + jsonEscape(activeLoginTime) + "\"";
+  json += ",\"timeoutRemainSec\":" + String(remSec);
+
+  json += "},\"lcd\":{";
+  json += "\"line1\":\"" + jsonEscape(lastLcdLine1) + "\"";
+  json += ",\"line2\":\"" + jsonEscape(lastLcdLine2) + "\"";
+  json += ",\"backlight\":" + String(lcdBacklightOn ? "true" : "false");
+  json += ",\"i2cOk\":" + String(cachedLcdI2cOk ? "true" : "false");
+  json += ",\"i2cAddr\":\"" + String(lcdAddrHex) + "\"";
+
+  json += "},\"sensors\":{";
+  json += "\"rfid\":{\"online\":" + String(rfidOnline ? "true" : "false");
+  json += ",\"versionHex\":\"" + String(verHex) + "\"";
+  json += ",\"txCtrlHex\":\"" + String(txHex) + "\"";
+  json += ",\"antennaOn\":" + String(((rfidTx & 0x03) == 0x03) ? "true" : "false");
+  json += ",\"lastUid\":\"" + jsonEscape(lastRfidUID) + "\"";
+  json += ",\"lastEvent\":\"" + jsonEscape(lastRfidEvent) + "\"}";
+  json += ",\"greenLed\":{\"pin\":" + String(GREEN_LED_PIN) + ",\"state\":" + String(digitalRead(GREEN_LED_PIN) == HIGH ? "true" : "false") + "}";
+  json += ",\"redLed\":{\"pin\":" + String(RED_LED_PIN) + ",\"state\":" + String(digitalRead(RED_LED_PIN) == HIGH ? "true" : "false") + "}";
+  json += ",\"buzzer\":{\"pin\":" + String(BUZZER_PIN) + ",\"state\":" + String(digitalRead(BUZZER_PIN) == HIGH ? "true" : "false") + "}";
+  json += ",\"strip\":{\"pin\":" + String(LED_STRIP_PIN) + ",\"numLeds\":" + String(NUM_LEDS) + ",\"brightness\":" + String(LED_STRIP_BRIGHTNESS) + ",\"activeZone\":" + String(activeLedZone) + "}";
+
+  json += "},\"network\":{";
+  json += "\"wifiConnected\":" + String(WiFi.status() == WL_CONNECTED ? "true" : "false");
+  json += ",\"ssid\":\"" + jsonEscape(WiFi.SSID().c_str()) + "\"";
+  json += ",\"ip\":\"" + WiFi.localIP().toString() + "\"";
+  json += ",\"gateway\":\"" + WiFi.gatewayIP().toString() + "\"";
+  json += ",\"rssi\":" + String(WiFi.RSSI());
+  json += ",\"mac\":\"" + WiFi.macAddress() + "\"";
+  json += ",\"firebaseReady\":" + String(Firebase.ready() ? "true" : "false");
+
+  json += "},\"storage\":{";
+  json += "\"studentsCount\":" + String(sCount);
+  json += ",\"booksCount\":" + String(bCount);
+  json += ",\"offlineLogsCount\":" + String(offCount);
+  json += ",\"fsQueue\":" + String(firestoreQueue ? uxQueueMessagesWaiting(firestoreQueue) : 0);
+  json += ",\"cmdQueue\":" + String(commandLogQueue ? uxQueueMessagesWaiting(commandLogQueue) : 0);
+
+  json += "},\"logs\":[";
+  DashboardLogEntry snap[MAX_DASHBOARD_LOGS];
+  size_t cnt = 0;
+  portENTER_CRITICAL(&dashLogMux);
+  cnt = dashLogCount;
+  for (size_t i = 0; i < cnt; i++) {
+    size_t idx = (dashLogHead + MAX_DASHBOARD_LOGS - 1 - i) % MAX_DASHBOARD_LOGS;
+    snap[i] = dashLogs[idx];
+  }
+  portEXIT_CRITICAL(&dashLogMux);
+
+  for (size_t i = 0; i < cnt; i++) {
+    if (i > 0) json += ",";
+    json += "{\"seq\":" + String(snap[i].seq);
+    json += ",\"time\":\"" + jsonEscape(snap[i].time) + "\"";
+    json += ",\"cat\":\"" + jsonEscape(snap[i].cat) + "\"";
+    json += ",\"tag\":\"" + jsonEscape(snap[i].tag) + "\"";
+    json += ",\"msg\":\"" + jsonEscape(snap[i].msg) + "\"}";
+  }
+  json += "]}";
+
+  dashboardServer.sendHeader(F("Cache-Control"), F("no-cache, no-store, must-revalidate"));
+  dashboardServer.send(200, "application/json", json);
+}
+
+void startDashboardServer() {
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  if (!dashboardServerStarted) {
+    dashboardServer.on("/", HTTP_GET, handleDashboardRoot);
+    dashboardServer.on("/api/status", HTTP_GET, handleDashboardStatus);
+    dashboardServer.onNotFound([]() {
+      dashboardServer.sendHeader(F("Location"), F("/"), true);
+      dashboardServer.send(302, F("text/plain"), "");
+    });
+    dashboardServer.begin();
+    dashboardServerStarted = true;
+  }
+
+  if (!mdnsStarted) {
+    if (MDNS.begin("shelfsense")) {
+      MDNS.addService("http", "tcp", DASHBOARD_PORT);
+      mdnsStarted = true;
+    }
+  }
+
+  Serial.println(F("---------------------------------------------------"));
+  Serial.print(F("[DASHBOARD] Local LAN Web Dashboard active on port "));
+  Serial.println(DASHBOARD_PORT);
+  Serial.print(F("[DASHBOARD] Open from any device on same Wi-Fi: http://"));
+  Serial.print(WiFi.localIP());
+  Serial.print(F(":"));
+  Serial.println(DASHBOARD_PORT);
+  if (mdnsStarted) {
+    Serial.print(F("[DASHBOARD] Or mDNS URL: http://shelfsense.local:"));
+    Serial.println(DASHBOARD_PORT);
+  }
+  Serial.println(F("---------------------------------------------------"));
+  addDashboardLog("SYSTEM", "DASHBOARD", ("LAN Dashboard live @ http://" + WiFi.localIP().toString() + ":" + String(DASHBOARD_PORT)).c_str());
+}
+
+void handleDashboardServer() {
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!dashboardServerStarted) {
+      startDashboardServer();
+    }
+    dashboardServer.handleClient();
+  }
+}
+
 // Runtime Wi-Fi supervisor & non-blocking Captive Portal handler
 void handleWiFiProvisioning() {
   if (captivePortalRunning) {
@@ -2849,6 +3350,7 @@ void handleWiFiProvisioning() {
       delay(1800);
 
       stopProvisioningPortal();
+      startDashboardServer();
       resetSystem();
     } else if (portalCredentialsSubmitted) {
       portalCredentialsSubmitted = false;
@@ -3783,6 +4285,9 @@ void queueCommandLog(const String& cmd,
     Serial.println(F("[COMMANDS-LOG] WARN: Background queue full! Dropping oldest log."));
     delete item;
   }
+
+  String cmdDashMsg = "CLI '" + cmd + "' -> " + executionStatus;
+  addDashboardLog("COMMAND", "CLI", cmdDashMsg.c_str());
 }
 
 // Periodic 30-second system clock & calendar broadcaster with full details
@@ -5141,6 +5646,8 @@ void runHardwareDiagnostics() {
   }
 
   if (i2cError == 0) {
+    cachedLcdI2cOk = true;
+    cachedLcdI2cAddr = targetAddr;
     Serial.print(F("[BOOT]     I2C LCD detected at address 0x"));
     Serial.println(targetAddr, HEX);
     lcd = LiquidCrystal_I2C(targetAddr, LCD_COLUMNS, LCD_ROWS);
@@ -5498,6 +6005,10 @@ void checkSerialCommands() {
             Serial.print(F("            Signal (RSSI)   : "));
             Serial.print(WiFi.RSSI());
             Serial.println(F(" dBm"));
+            Serial.print(F("            LAN Dashboard   : http://"));
+            Serial.print(WiFi.localIP());
+            Serial.print(F(":"));
+            Serial.println(DASHBOARD_PORT);
           }
           xSemaphoreTake(nvsMutex, portMAX_DELAY);
           String pSSID = wifiPrefs.getString("ssid", "");
@@ -5619,6 +6130,9 @@ void loop() {
   // Runtime Wi-Fi supervisor & non-blocking Captive Portal handler
   handleWiFiProvisioning();
 
+  // Local LAN Web Dashboard handler (available whenever Wi-Fi is connected, even offline)
+  handleDashboardServer();
+
   // Check for interactive Serial Monitor commands (e.g. typing "all", "rom", "upt", "clr", "clrupt")
   checkSerialCommands();
 
@@ -5722,6 +6236,8 @@ void loop() {
   // Retrieve formatted UID into stack buffer (prevents dynamic heap fragmentation)
   char scannedUID[32];
   readCardUID(scannedUID, sizeof(scannedUID));
+  strncpy(lastRfidUID, scannedUID, sizeof(lastRfidUID) - 1);
+  lastRfidUID[sizeof(lastRfidUID) - 1] = '\0';
 
   // Route scanned card to the appropriate state handler
   if (currentState == WAITING_FOR_STUDENT) {
