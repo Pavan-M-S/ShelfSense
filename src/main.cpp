@@ -219,6 +219,7 @@ Adafruit_NeoPixel strip(NUM_LEDS, LED_STRIP_PIN, NEO_GRB + NEO_KHZ800);
 FirebaseData fbdo;     // Core 0: Background Firestore worker (20s roster sync, log queue, offline flush)
 FirebaseAuth auth;
 FirebaseConfig config;
+volatile bool firebaseReadyState = false; // Thread-safe mirror of Firebase.ready() for Core 1 reads
 
 // ESP32 Non-Volatile Storage (Preferences) for offline-first student roster, book catalog & offline log buffering
 Preferences studentPrefs;
@@ -903,8 +904,10 @@ void firestoreSyncTask(void* pvParameters) {
     vTaskDelay(pdMS_TO_TICKS(200));
   }
   if (Firebase.ready()) {
+    firebaseReadyState = true;
     Serial.println(F("[FIREBASE] Authentication SUCCESS! Client is ready for Firestore operations."));
   } else {
+    firebaseReadyState = false;
     Serial.println(F("[FIREBASE] WARN: Firebase not ready yet after initial window. Will keep refreshing in loop."));
   }
 
@@ -919,6 +922,7 @@ void firestoreSyncTask(void* pvParameters) {
   for (;;) {
     // A. Proactive Wi-Fi connection supervisor
     if (WiFi.status() != WL_CONNECTED) {
+      firebaseReadyState = false;
       if (captivePortalRunning) {
         // Yield while Captive Portal is active; do not disrupt AP
         vTaskDelay(pdMS_TO_TICKS(500));
@@ -934,8 +938,9 @@ void firestoreSyncTask(void* pvParameters) {
       continue;
     }
 
-    // B. Check if Firebase is ready
+    // B. Check if Firebase is ready (only called on Core 0 to avoid cross-core token/session races)
     bool fbReady = Firebase.ready();
+    firebaseReadyState = fbReady;
 
     if (fbReady) {
       // Boot-Time Synchronization (executed once upon boot)
@@ -1943,7 +1948,7 @@ bool runInternetAndFirebaseTest(String& summaryOut) {
   Serial.print(timeBuf);
   Serial.println(F(")"));
 
-  bool fbReady = Firebase.ready();
+  bool fbReady = firebaseReadyState;
   xSemaphoreTake(nvsMutex, portMAX_DELAY);
   uint16_t offLogCount = offlineLogsPrefs.getUShort("count", 0);
   xSemaphoreGive(nvsMutex);
@@ -3244,7 +3249,7 @@ void handleDashboardStatus() {
   json += ",\"gateway\":\"" + WiFi.gatewayIP().toString() + "\"";
   json += ",\"rssi\":" + String(WiFi.RSSI());
   json += ",\"mac\":\"" + WiFi.macAddress() + "\"";
-  json += ",\"firebaseReady\":" + String(Firebase.ready() ? "true" : "false");
+  json += ",\"firebaseReady\":" + String(firebaseReadyState ? "true" : "false");
 
   json += "},\"storage\":{";
   json += "\"studentsCount\":" + String(sCount);
@@ -4702,7 +4707,14 @@ bool compareAndSyncRoster(bool isBoot, bool &outDiffDetected) {
   String pageToken = "";
   bool fetchFailed = false;
 
+  fbdo.clear();
+
   do {
+    if (WiFi.status() != WL_CONNECTED || !Firebase.ready()) {
+      firebaseReadyState = false;
+      fetchFailed = true;
+      break;
+    }
     Serial.println(F("[AUTH-SYNC] Sending GET collection request to Firestore..."));
     Serial.printf("[HEAP] Free: %u | Max Alloc: %u\n", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
     bool getOk = Firebase.Firestore.listDocuments(&fbdo, FIREBASE_PROJECT_ID, "", FIRESTORE_STUDENTS, 20, pageToken, "", "", false);
@@ -4941,7 +4953,14 @@ bool compareAndSyncBooks(bool isBoot, bool &outDiffDetected) {
   String pageToken = "";
   bool fetchFailed = false;
 
+  fbdo.clear();
+
   do {
+    if (WiFi.status() != WL_CONNECTED || !Firebase.ready()) {
+      firebaseReadyState = false;
+      fetchFailed = true;
+      break;
+    }
     Serial.println(F("[BOOK-SYNC] Sending GET collection request to Firestore (book_names)..."));
     bool getOk = Firebase.Firestore.listDocuments(&fbdo, FIREBASE_PROJECT_ID, "", FIRESTORE_BOOKS, 20, pageToken, "", "", false);
     int httpCode = fbdo.httpCode();
