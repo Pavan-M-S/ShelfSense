@@ -3254,28 +3254,23 @@ void handleDashboardStatus() {
   json += ",\"cmdQueue\":" + String(commandLogQueue ? uxQueueMessagesWaiting(commandLogQueue) : 0);
 
   json += "},\"logs\":[";
+  static DashboardLogEntry snap[MAX_DASHBOARD_LOGS];
   size_t cnt = 0;
   portENTER_CRITICAL(&dashLogMux);
   cnt = dashLogCount;
+  for (size_t i = 0; i < cnt; i++) {
+    size_t idx = (dashLogHead + MAX_DASHBOARD_LOGS - 1 - i) % MAX_DASHBOARD_LOGS;
+    snap[i] = dashLogs[idx];
+  }
   portEXIT_CRITICAL(&dashLogMux);
 
   for (size_t i = 0; i < cnt; i++) {
-    DashboardLogEntry entry;
-    bool hasEntry = false;
-    portENTER_CRITICAL(&dashLogMux);
-    if (i < dashLogCount) {
-      size_t idx = (dashLogHead + MAX_DASHBOARD_LOGS - 1 - i) % MAX_DASHBOARD_LOGS;
-      entry = dashLogs[idx];
-      hasEntry = true;
-    }
-    portEXIT_CRITICAL(&dashLogMux);
-    if (!hasEntry) break;
     if (i > 0) json += ",";
-    json += "{\"seq\":" + String(entry.seq);
-    json += ",\"time\":\"" + jsonEscape(entry.time) + "\"";
-    json += ",\"cat\":\"" + jsonEscape(entry.cat) + "\"";
-    json += ",\"tag\":\"" + jsonEscape(entry.tag) + "\"";
-    json += ",\"msg\":\"" + jsonEscape(entry.msg) + "\"}";
+    json += "{\"seq\":" + String(snap[i].seq);
+    json += ",\"time\":\"" + jsonEscape(snap[i].time) + "\"";
+    json += ",\"cat\":\"" + jsonEscape(snap[i].cat) + "\"";
+    json += ",\"tag\":\"" + jsonEscape(snap[i].tag) + "\"";
+    json += ",\"msg\":\"" + jsonEscape(snap[i].msg) + "\"}";
   }
   json += "]}";
 
@@ -5833,7 +5828,7 @@ void setup() {
   vTaskPrioritySet(NULL, 3);
 
   // Launch background Firestore sync task on Core 0 with LOW PRIORITY (Priority 1)
-  // and 12KB stack for TLS/Firestore sync while preserving heap headroom
+  // and 12KB stack for TLS / Firestore operations
   xTaskCreatePinnedToCore(
     firestoreSyncTask,
     "FirestoreSyncTask",
