@@ -229,6 +229,7 @@ WiFiManager wm;
 
 // Captive Portal runtime state variables
 volatile bool captivePortalRunning = false;
+bool portalCredentialsSubmitted = false;
 bool wifiConnectionFailedReported = false;
 unsigned long wifiDisconnectedStartTime = 0;
 const unsigned long WIFI_DISCONNECT_GRACE_PERIOD_MS = 10000; // 10-second grace period before starting captive portal
@@ -2688,6 +2689,15 @@ void startProvisioningPortal() {
     wm.server->on("/success.txt", redirectToCaptivePortal);
   });
 
+  wm.setPreSaveConfigCallback([]() {
+    portalCredentialsSubmitted = true;
+    Serial.println();
+    Serial.println(F("---------------------------------------------------"));
+    Serial.println(F("[PORTAL]   Wi-Fi credentials received from Captive Portal!"));
+    showMessage("Credentials Recd", "Connecting WiFi ");
+    Serial.println(F("---------------------------------------------------"));
+  });
+
   wm.setSaveConfigCallback([]() {
     Serial.println();
     Serial.println(F("---------------------------------------------------"));
@@ -2822,6 +2832,7 @@ void handleWiFiProvisioning() {
     wm.process();
 
     if (WiFi.status() == WL_CONNECTED) {
+      portalCredentialsSubmitted = false;
       Serial.println();
       Serial.println(F("==================================================="));
       Serial.println(F("[WIFI]     Connection established successfully via Captive Portal!"));
@@ -2834,8 +2845,19 @@ void handleWiFiProvisioning() {
       Serial.println(F(" dBm"));
       Serial.println(F("==================================================="));
 
+      showMessage("WiFi Connected! ", "Portal Closing  ");
+      delay(1800);
+
       stopProvisioningPortal();
       resetSystem();
+    } else if (portalCredentialsSubmitted) {
+      portalCredentialsSubmitted = false;
+      Serial.println(F("---------------------------------------------------"));
+      Serial.println(F("[WIFI]     Connection FAILED with submitted credentials! Portal remains open."));
+      Serial.println(F("---------------------------------------------------"));
+      showMessage("WiFi Conn Failed", "Try Again...    ");
+      delay(2000);
+      showWiFiConnectionErrorLCD();
     }
   } else {
     // Portal is not active. Monitor Wi-Fi connection health.
