@@ -1954,28 +1954,51 @@ void showWiFiConnectionErrorLCD() {
   Serial.println(F("[LCD]      Displaying: \"wifi connection error\""));
 }
 
-// Directs all captive portal probe requests and root hits directly to the Wi-Fi scan page (/wifi)
+// Directs all captive portal probe requests and root hits cleanly for Android, iOS, Windows & Ubuntu
 void redirectToCaptivePortal() {
   String uri = wm.server->uri();
   if (uri == "/wifi" || uri == "/wifisave" || uri == "/info" || uri == "/status") {
     return;
   }
 
+  String host = wm.server->hostHeader();
+  String acceptHdr = wm.server->header("Accept");
+
   Serial.print(F("[PORTAL]   Captive probe on: '"));
   Serial.print(uri);
   Serial.print(F("' (Host: "));
-  Serial.print(wm.server->hostHeader());
-  Serial.println(F(") -> Auto-redirecting to /wifi"));
+  Serial.print(host);
+  Serial.println(F(")"));
 
-  wm.server->sendHeader(F("Location"), F("http://192.168.4.1/wifi"), true);
   wm.server->sendHeader(F("Cache-Control"), F("no-cache, no-store, must-revalidate"));
   wm.server->sendHeader(F("Pragma"), F("no-cache"));
   wm.server->sendHeader(F("Expires"), F("-1"));
 
+  // 1. RFC 8908 / 8910 Captive Portal API JSON response (DHCP Option 114 clients)
+  if (acceptHdr.indexOf("captive+json") >= 0 || uri == "/capport") {
+    wm.server->send(200, F("application/captive+json"), F("{\"captive\":true,\"user-portal-url\":\"http://192.168.4.1/\"}"));
+    return;
+  }
+
+  // 2. For external probe URLs (e.g. /generate_204, /connecttest.txt, connectivity-check.ubuntu.com/),
+  //    return a fast standard 302 redirect to http://192.168.4.1/ (zero blocking scan delay).
+  //    Apple CNA (/hotspot-detect.html) and direct 192.168.4.1/ hits receive 200 OK HTML below.
+  bool isAppleProbe = (uri == "/hotspot-detect.html" || uri == "/library/test/success.html" || uri == "/success.html");
+  bool isPortalRoot = (uri == "/" && (host == "192.168.4.1" || host == "192.168.4.1:80"));
+
+  if (!isAppleProbe && !isPortalRoot) {
+    Serial.println(F("[PORTAL]   -> Sending fast 302 redirect to http://192.168.4.1/"));
+    wm.server->sendHeader(F("Location"), F("http://192.168.4.1/"), true);
+    wm.server->send(302, F("text/plain"), "");
+    return;
+  }
+
+  Serial.println(F("[PORTAL]   -> Serving instant 200 OK portal launcher (navigating to /wifi)"));
+
   const char redirectBody[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 <html lang='en'><head>
 <meta charset='utf-8'>
-<meta http-equiv='refresh' content='0;url=http://192.168.4.1/wifi'>
+<meta http-equiv='refresh' content='1;url=http://192.168.4.1/wifi'>
 <meta name='viewport' content='width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no'>
 <title>ShelfSense Wi-Fi Setup</title>
 <style>
@@ -2073,7 +2096,7 @@ a.btn:hover {
   transform: translateY(-1px);
 }
 </style>
-<script>window.location.replace('http://192.168.4.1/wifi');</script>
+<script>setTimeout(function(){window.location.replace('http://192.168.4.1/wifi');},150);</script>
 </head>
 <body>
 <div class='c'>
@@ -2093,7 +2116,7 @@ a.btn:hover {
 </div>
 </body></html>)rawliteral";
 
-  wm.server->send(302, F("text/html"), redirectBody);
+  wm.server->send(200, F("text/html"), redirectBody);
 }
 
 // Aesthetic, high-performance styling and interactive script injected into Captive Portal <head>
@@ -2631,27 +2654,37 @@ void startProvisioningPortal() {
 
   wm.setWebServerCallback([]() {
     Serial.println(F("[PORTAL]   Installing Captive Portal auto-popup endpoints..."));
+    const char* collectHdrs[] = {"Accept"};
+    wm.server->collectHeaders(collectHdrs, 1);
 
-    // 1. Root redirect directly to /wifi (scan and password page)
+    // 1. Root & RFC 8908/8910 Captive Portal API endpoint
     wm.server->on("/", redirectToCaptivePortal);
+    wm.server->on("/capport", redirectToCaptivePortal);
 
-    // 2. Android / Google / ChromeOS captive detection URLs
+    // 2. Android / Google / ChromeOS / Phone vendor captive detection URLs
     wm.server->on("/generate_204", redirectToCaptivePortal);
     wm.server->on("/gen_204", redirectToCaptivePortal);
-    wm.server->on("/check_network_status", redirectToCaptivePortal);
+    wm.server->on("/generate204", redirectToCaptivePortal);
+    wm.server->on("/mobile/status.php", redirectToCaptivePortal);
+    wm.server->on("/blank.html", redirectToCaptivePortal);
+    wm.server->on("/kindle-wifi/wifistub.html", redirectToCaptivePortal);
 
     // 3. Apple iOS / macOS / iPadOS Captive Network Assistant (CNA) URLs
     wm.server->on("/hotspot-detect.html", redirectToCaptivePortal);
-    wm.server->on("/canonical.html", redirectToCaptivePortal);
-    wm.server->on("/success.html", redirectToCaptivePortal);
     wm.server->on("/library/test/success.html", redirectToCaptivePortal);
+    wm.server->on("/success.html", redirectToCaptivePortal);
 
     // 4. Windows / Microsoft NCSI captive detection URLs
     wm.server->on("/connecttest.txt", redirectToCaptivePortal);
     wm.server->on("/ncsi.txt", redirectToCaptivePortal);
     wm.server->on("/redirect", redirectToCaptivePortal);
+    wm.server->on("/fwlink", redirectToCaptivePortal);
 
-    // 5. Firefox / Linux captive detection URL
+    // 5. Ubuntu / GNOME NetworkManager & Firefox captive detection URLs
+    wm.server->on("/check_network_status", redirectToCaptivePortal);
+    wm.server->on("/check_network_status.txt", redirectToCaptivePortal);
+    wm.server->on("/connectivity-check.html", redirectToCaptivePortal);
+    wm.server->on("/canonical.html", redirectToCaptivePortal);
     wm.server->on("/success.txt", redirectToCaptivePortal);
   });
 
@@ -2676,6 +2709,11 @@ void startProvisioningPortal() {
   });
 
   wm.startConfigPortal(PORTAL_AP_NAME, PORTAL_AP_PASSWORD);
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 4, 2)
+  if (WiFi.AP.enableDhcpCaptivePortal()) {
+    Serial.println(F("[PORTAL]   RFC 8910 DHCP Option 114 Captive Portal URI enabled (http://192.168.4.1)"));
+  }
+#endif
   captivePortalRunning = true;
 }
 
@@ -5245,6 +5283,10 @@ void setup() {
     Serial.println(F("[FIREBASE] ERROR: Failed to create FreeRTOS Command Log queue!"));
   }
 
+  // Perform full hardware diagnostics & welcome display sequence BEFORE Wi-Fi/Captive Portal
+  // so LCD is initialized first and SoftAP does not broadcast while boot delays block wm.process()
+  runHardwareDiagnostics();
+
   // Register Wi-Fi Event Handler for diagnostic monitoring
   WiFi.onEvent(onWiFiEvent);
 
@@ -5270,9 +5312,6 @@ void setup() {
     &firestoreTaskHandle,
     0
   );
-
-  // Perform full hardware diagnostics & welcome display sequence
-  runHardwareDiagnostics();
 
   // Reset system to ready state (Line 1: "Please Tap Your ", Line 2: "Student ID Card ")
   resetSystem();
