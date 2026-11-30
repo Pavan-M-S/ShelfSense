@@ -132,9 +132,6 @@
 #include <vector>
 #include "secrets.h"
 
-// Expand Arduino loopTask stack size on Core 1 from default 8KB to 16KB to support BearSSL HTTPS operations
-SET_LOOP_TASK_STACK_SIZE(16384);
-
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
 // ESP-IDF v5+ Task Watchdog compatibility overload
 inline esp_err_t esp_task_wdt_init(uint32_t timeout_sec, bool panic) {
@@ -247,7 +244,7 @@ bool cachedLcdI2cOk = false;
 uint8_t cachedLcdI2cAddr = LCD_I2C_ADDR;
 
 // Thread-safe circular log buffer for Live Dashboard
-#define MAX_DASHBOARD_LOGS 40
+#define MAX_DASHBOARD_LOGS 20
 struct DashboardLogEntry {
   uint32_t seq;
   char time[20];
@@ -893,7 +890,6 @@ void firestoreSyncTask(void* pvParameters) {
   config.timeout.wifiReconnect = 5 * 1000;
 
   Firebase.reconnectNetwork(true);
-  fbdo.setBSSLBufferSize(4096 /* Rx buffer */, 2048 /* Tx buffer */);
   fbdo.setResponseSize(8192);
 
   Firebase.begin(&config, &auth);
@@ -3258,23 +3254,28 @@ void handleDashboardStatus() {
   json += ",\"cmdQueue\":" + String(commandLogQueue ? uxQueueMessagesWaiting(commandLogQueue) : 0);
 
   json += "},\"logs\":[";
-  DashboardLogEntry snap[MAX_DASHBOARD_LOGS];
   size_t cnt = 0;
   portENTER_CRITICAL(&dashLogMux);
   cnt = dashLogCount;
-  for (size_t i = 0; i < cnt; i++) {
-    size_t idx = (dashLogHead + MAX_DASHBOARD_LOGS - 1 - i) % MAX_DASHBOARD_LOGS;
-    snap[i] = dashLogs[idx];
-  }
   portEXIT_CRITICAL(&dashLogMux);
 
   for (size_t i = 0; i < cnt; i++) {
+    DashboardLogEntry entry;
+    bool hasEntry = false;
+    portENTER_CRITICAL(&dashLogMux);
+    if (i < dashLogCount) {
+      size_t idx = (dashLogHead + MAX_DASHBOARD_LOGS - 1 - i) % MAX_DASHBOARD_LOGS;
+      entry = dashLogs[idx];
+      hasEntry = true;
+    }
+    portEXIT_CRITICAL(&dashLogMux);
+    if (!hasEntry) break;
     if (i > 0) json += ",";
-    json += "{\"seq\":" + String(snap[i].seq);
-    json += ",\"time\":\"" + jsonEscape(snap[i].time) + "\"";
-    json += ",\"cat\":\"" + jsonEscape(snap[i].cat) + "\"";
-    json += ",\"tag\":\"" + jsonEscape(snap[i].tag) + "\"";
-    json += ",\"msg\":\"" + jsonEscape(snap[i].msg) + "\"}";
+    json += "{\"seq\":" + String(entry.seq);
+    json += ",\"time\":\"" + jsonEscape(entry.time) + "\"";
+    json += ",\"cat\":\"" + jsonEscape(entry.cat) + "\"";
+    json += ",\"tag\":\"" + jsonEscape(entry.tag) + "\"";
+    json += ",\"msg\":\"" + jsonEscape(entry.msg) + "\"}";
   }
   json += "]}";
 
@@ -4708,7 +4709,8 @@ bool compareAndSyncRoster(bool isBoot, bool &outDiffDetected) {
 
   do {
     Serial.println(F("[AUTH-SYNC] Sending GET collection request to Firestore..."));
-    bool getOk = Firebase.Firestore.listDocuments(&fbdo, FIREBASE_PROJECT_ID, "(default)", FIRESTORE_STUDENTS, 100, pageToken, "", "", false);
+    Serial.printf("[HEAP] Free: %u | Max Alloc: %u\n", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+    bool getOk = Firebase.Firestore.listDocuments(&fbdo, FIREBASE_PROJECT_ID, "", FIRESTORE_STUDENTS, 20, pageToken, "", "", false);
     int httpCode = fbdo.httpCode();
     String payload = "";
     String errorReason = "";
@@ -4946,7 +4948,7 @@ bool compareAndSyncBooks(bool isBoot, bool &outDiffDetected) {
 
   do {
     Serial.println(F("[BOOK-SYNC] Sending GET collection request to Firestore (book_names)..."));
-    bool getOk = Firebase.Firestore.listDocuments(&fbdo, FIREBASE_PROJECT_ID, "(default)", FIRESTORE_BOOKS, 100, pageToken, "", "", false);
+    bool getOk = Firebase.Firestore.listDocuments(&fbdo, FIREBASE_PROJECT_ID, "", FIRESTORE_BOOKS, 20, pageToken, "", "", false);
     int httpCode = fbdo.httpCode();
     String payload = "";
     String errorReason = "";
@@ -5831,11 +5833,11 @@ void setup() {
   vTaskPrioritySet(NULL, 3);
 
   // Launch background Firestore sync task on Core 0 with LOW PRIORITY (Priority 1)
-  // and 20KB generous stack to avoid TLS stack pressure
+  // and 12KB stack for TLS/Firestore sync while preserving heap headroom
   xTaskCreatePinnedToCore(
     firestoreSyncTask,
     "FirestoreSyncTask",
-    20480,
+    12288,
     NULL,
     1,
     &firestoreTaskHandle,
