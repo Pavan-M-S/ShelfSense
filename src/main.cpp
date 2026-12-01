@@ -264,9 +264,13 @@ void addDashboardLog(const char* category, const char* tag, const char* message)
 // Captive Portal runtime state variables
 volatile bool captivePortalRunning = false;
 bool portalCredentialsSubmitted = false;
+bool manualPortalRequested = false;
 bool wifiConnectionFailedReported = false;
 unsigned long wifiDisconnectedStartTime = 0;
-const unsigned long WIFI_DISCONNECT_GRACE_PERIOD_MS = 10000; // 10-second grace period before starting captive portal
+bool gracePeriodReconnectAttempted = false;
+unsigned long lastPortalAutoRetryTime = 0;
+const unsigned long WIFI_DISCONNECT_GRACE_PERIOD_MS = 30000; // 30-second grace period before starting captive portal
+const unsigned long PORTAL_AUTO_RETRY_INTERVAL_MS  = 25000; // Retry known Wi-Fi every 25s if no client is on AP
 
 // FreeRTOS Queue, Task & Mutex handles for background Firestore sync & thread-safe NVS
 QueueHandle_t firestoreQueue = NULL;
@@ -920,21 +924,10 @@ void firestoreSyncTask(void* pvParameters) {
 
   // Infinite processing loop on Core 0
   for (;;) {
-    // A. Proactive Wi-Fi connection supervisor
-    if (WiFi.status() != WL_CONNECTED) {
+    // A. Wait cleanly while Wi-Fi STA is disconnected or obtaining IP (reconnection is managed on Core 1 / WiFi driver)
+    if (WiFi.status() != WL_CONNECTED || WiFi.localIP() == IPAddress(0, 0, 0, 0)) {
       firebaseReadyState = false;
-      if (captivePortalRunning) {
-        // Yield while Captive Portal is active; do not disrupt AP
-        vTaskDelay(pdMS_TO_TICKS(500));
-        continue;
-      }
-      static unsigned long lastWifiReconnect = 0;
-      if (millis() - lastWifiReconnect > 5000) {
-        lastWifiReconnect = millis();
-        Serial.println(F("[WIFI]     Link disconnected! Auto-reconnecting in background..."));
-        WiFi.reconnect();
-      }
-      vTaskDelay(pdMS_TO_TICKS(200));
+      vTaskDelay(pdMS_TO_TICKS(captivePortalRunning ? 500 : 300));
       continue;
     }
 
@@ -1263,7 +1256,7 @@ void firestoreSyncTask(void* pvParameters) {
 }
 
 // Wi-Fi Event Handler for detailed Serial diagnostic logging
-void onWiFiEvent(WiFiEvent_t event) {
+void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
   switch (event) {
     case ARDUINO_EVENT_WIFI_STA_START:
       Serial.println(F("[WIFI]     Station mode started"));
@@ -1273,18 +1266,29 @@ void onWiFiEvent(WiFiEvent_t event) {
       Serial.print(WiFi.SSID());
       Serial.println(F("\""));
       break;
-    case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+    case ARDUINO_EVENT_WIFI_STA_GOT_IP: {
+      char logBuf[96];
+      IPAddress ip = WiFi.localIP();
+      snprintf(logBuf, sizeof(logBuf), "Connected to %.32s @ %u.%u.%u.%u",
+               WiFi.SSID().c_str(), ip[0], ip[1], ip[2], ip[3]);
       Serial.print(F("[WIFI]     IP Address obtained: "));
-      Serial.print(WiFi.localIP());
+      Serial.print(ip);
       Serial.print(F(" | RSSI: "));
       Serial.print(WiFi.RSSI());
       Serial.println(F(" dBm"));
-      addDashboardLog("CLOUD", "WIFI", ("Connected to " + WiFi.SSID() + " @ " + WiFi.localIP().toString()).c_str());
+      addDashboardLog("CLOUD", "WIFI", logBuf);
       break;
-    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
-      Serial.println(F("[WIFI]     Disconnected from Wi-Fi! Auto-reconnecting in background..."));
-      addDashboardLog("CLOUD", "WIFI", "Disconnected from Wi-Fi; auto-reconnecting");
+    }
+    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED: {
+      char logBuf[72];
+      uint8_t reason = info.wifi_sta_disconnected.reason;
+      snprintf(logBuf, sizeof(logBuf), "Disconnected from Wi-Fi (reason=%u); auto-reconnecting", (unsigned int)reason);
+      Serial.print(F("[WIFI]     Disconnected from Wi-Fi! Reason code: "));
+      Serial.print(reason);
+      Serial.println(F(" (Auto-reconnecting in background...)"));
+      addDashboardLog("CLOUD", "WIFI", logBuf);
       break;
+    }
     case ARDUINO_EVENT_WIFI_AP_START:
       Serial.println(F("[PORTAL]   Captive Portal SoftAP started: 'ShelfSense-Setup'"));
       break;
@@ -2740,15 +2744,24 @@ void startProvisioningPortal() {
   showWiFiConnectionErrorLCD();
   wifiConnectionFailedReported = true;
 
+  // Keep ESP32 flash NVS (nvs.net80211) free of AP/AP_STA state; credentials are stored in wifiPrefs
+  WiFi.persistent(false);
+  WiFi.setSleep(false);
+
   // Set explicit AP static IP (192.168.4.1) so DHCP server hands out 192.168.4.1 as Gateway and DNS
   wm.setAPStaticIPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1), IPAddress(255, 255, 255, 0));
   wm.setConfigPortalBlocking(false); // Non-blocking!
+  wm.setDisableConfigPortal(false);  // Prevent auto-shutdown before stopProvisioningPortal() (avoids double-shutdown null crash)
+  wm.setBreakAfterConfig(false);     // Keep portal open if submitted credentials fail to connect
+  wm.setCleanConnect(true);          // Cleanly reset stale STA state before associating
+  wm.setConnectRetries(2);           // Retry STA association once on transient handshake failure
+  wm.setWiFiAutoReconnect(true);
   wm.setConfigPortalTimeout(0);      // Keep open until configured or Wi-Fi reconnects
   wm.setConnectTimeout(15);          // 15 seconds connection timeout
   wm.setTitle("ShelfSense Wi-Fi Setup");
   wm.setScanDispPerc(true);          // Display signal strength as percentage
   wm.setRemoveDuplicateAPs(true);    // Filter duplicate SSIDs to keep scan list clean
-  wm.setMinimumSignalQuality(10);    // Filter out weak (<10%) networks
+  wm.setMinimumSignalQuality(5);     // Allow connecting to weaker 2.4GHz networks
   std::vector<const char *> menu = {"wifi"};
   wm.setMenu(menu);                  // Lock WiFiManager menu to Wi-Fi setup only
   wm.setCaptivePortalEnable(true);   // Ensure captive portal redirection is enabled
@@ -2831,28 +2844,75 @@ void startProvisioningPortal() {
   });
 
   wm.startConfigPortal(PORTAL_AP_NAME, PORTAL_AP_PASSWORD);
+  WiFi.setSleep(false);
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 4, 2)
   if (WiFi.AP.enableDhcpCaptivePortal()) {
     Serial.println(F("[PORTAL]   RFC 8910 DHCP Option 114 Captive Portal URI enabled (http://192.168.4.1)"));
   }
 #endif
   captivePortalRunning = true;
+  lastPortalAutoRetryTime = millis();
 }
 
 // Stops the Wi-Fi Provisioning Captive Portal
 void stopProvisioningPortal() {
-  if (!captivePortalRunning) return;
+  if (!captivePortalRunning && !wm.getConfigPortalActive()) return;
   Serial.println(F("[PORTAL]   Shutting down captive portal..."));
-  wm.stopConfigPortal();
+  if (wm.getConfigPortalActive()) {
+    wm.stopConfigPortal();
+  }
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.setAutoReconnect(true);
   captivePortalRunning = false;
+  manualPortalRequested = false;
   wifiDisconnectedStartTime = 0;
+  gracePeriodReconnectAttempted = false;
   wifiConnectionFailedReported = false;
   Serial.println(F("[PORTAL]   Captive portal closed."));
 }
 
+// Helper: connects STA to a given SSID/password and waits for both WL_CONNECTED and a valid DHCP IP
+bool connectStaWithTimeout(const char* ssid, const char* pass, uint32_t timeoutMs) {
+  if (!ssid || ssid[0] == '\0') return false;
+  Serial.print(F("[WIFI]     Attempting connection to \""));
+  Serial.print(ssid);
+  Serial.println(F("\"..."));
+
+  WiFi.disconnect(false, true);
+  delay(150);
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(ssid, pass);
+
+  unsigned long startWait = millis();
+  while ((WiFi.status() != WL_CONNECTED || WiFi.localIP() == IPAddress(0, 0, 0, 0)) &&
+         (millis() - startWait < timeoutMs)) {
+    delay(250);
+    Serial.print(F("."));
+  }
+  Serial.println();
+
+  if (WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0)) {
+    Serial.print(F("[WIFI]     SUCCESS! Connected to \""));
+    Serial.print(ssid);
+    Serial.println(F("\""));
+    return true;
+  }
+
+  Serial.print(F("[WIFI]     FAILED to connect to \""));
+  Serial.print(ssid);
+  Serial.println(F("\""));
+  return false;
+}
+
 // Proactive Wi-Fi connection with fallback to hardcoded WIFI_SSID & Captive Portal
 void initWiFiConnection() {
-  WiFi.persistent(true);
+  // Never persist SoftAP/STA mode flags into ESP32 nvs.net80211; credentials live in wifiPrefs & secrets.h
+  WiFi.persistent(false);
+  WiFi.softAPdisconnect(true);
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
   WiFi.setAutoReconnect(true);
@@ -2864,63 +2924,33 @@ void initWiFiConnection() {
 
   bool connected = false;
 
-  // 1. Try saved / provisioned Wi-Fi credentials from ROM NVS first
-  if (provSSID.length() > 0) {
+  // If secrets.h was updated for the same SSID as NVS, clear the stale NVS entry so secrets.h wins cleanly
+  if (provSSID.length() > 0 && provSSID == WIFI_SSID && provPass != WIFI_PASSWORD) {
+    Serial.println(F("[WIFI]     Detected updated password in secrets.h; clearing stale NVS Wi-Fi password..."));
+    xSemaphoreTake(nvsMutex, portMAX_DELAY);
+    wifiPrefs.remove("ssid");
+    wifiPrefs.remove("pass");
+    xSemaphoreGive(nvsMutex);
+    provSSID = "";
+    provPass = "";
+  }
+
+  // 1. Try saved / provisioned Wi-Fi credentials from ROM NVS first (if distinct from secrets.h)
+  if (provSSID.length() > 0 && provSSID != WIFI_SSID) {
     Serial.println(F("---------------------------------------------------"));
     Serial.print(F("[WIFI]     Found provisioned credentials in ROM NVS: \""));
     Serial.print(provSSID);
     Serial.println(F("\""));
-    Serial.print(F("[WIFI]     Attempting connection to \""));
-    Serial.print(provSSID);
-    Serial.println(F("\"..."));
-
-    WiFi.begin(provSSID.c_str(), provPass.c_str());
-    unsigned long startWait = millis();
-    while (WiFi.status() != WL_CONNECTED && (millis() - startWait < 8000)) {
-      delay(250);
-      Serial.print(F("."));
-    }
-    Serial.println();
-
-    if (WiFi.status() == WL_CONNECTED) {
-      connected = true;
-      Serial.print(F("[WIFI]     SUCCESS! Connected to provisioned network: \""));
-      Serial.print(provSSID);
-      Serial.println(F("\""));
-    } else {
-      Serial.print(F("[WIFI]     FAILED to connect to provisioned network: \""));
-      Serial.print(provSSID);
-      Serial.println(F("\""));
-    }
+    connected = connectStaWithTimeout(provSSID.c_str(), provPass.c_str(), 12000);
   }
 
-  // 2. If provisioned Wi-Fi failed or not set, try default hardcoded network (#define WIFI_SSID)
+  // 2. Try default hardcoded network (#define WIFI_SSID in secrets.h)
   if (!connected) {
     Serial.println(F("---------------------------------------------------"));
-    Serial.print(F("[WIFI]     Attempting connection to default defined network: \""));
+    Serial.print(F("[WIFI]     Using default network from secrets.h: \""));
     Serial.print(WIFI_SSID);
-    Serial.println(F("\"..."));
-
-    WiFi.disconnect();
-    delay(200);
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-    unsigned long startWait = millis();
-    while (WiFi.status() != WL_CONNECTED && (millis() - startWait < 8000)) {
-      delay(250);
-      Serial.print(F("."));
-    }
-    Serial.println();
-
-    if (WiFi.status() == WL_CONNECTED) {
-      connected = true;
-      Serial.print(F("[WIFI]     SUCCESS! Connected to default network: \""));
-      Serial.print(WIFI_SSID);
-      Serial.println(F("\""));
-    } else {
-      Serial.print(F("[WIFI]     FAILED to connect to default network: \""));
-      Serial.print(WIFI_SSID);
-      Serial.println(F("\""));
-    }
+    Serial.println(F("\""));
+    connected = connectStaWithTimeout(WIFI_SSID, WIFI_PASSWORD, 15000);
   }
 
   // 3. Fallback: If neither connected, start Captive Portal and display error on LCD!
@@ -3320,7 +3350,7 @@ void startDashboardServer() {
 }
 
 void handleDashboardServer() {
-  if (WiFi.status() == WL_CONNECTED) {
+  if (!captivePortalRunning && WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0)) {
     if (!dashboardServerStarted) {
       startDashboardServer();
     }
@@ -3333,11 +3363,11 @@ void handleWiFiProvisioning() {
   if (captivePortalRunning) {
     wm.process();
 
-    if (WiFi.status() == WL_CONNECTED) {
+    if (WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0)) {
       portalCredentialsSubmitted = false;
       Serial.println();
       Serial.println(F("==================================================="));
-      Serial.println(F("[WIFI]     Connection established successfully via Captive Portal!"));
+      Serial.println(F("[WIFI]     Connection established! Closing Captive Portal..."));
       Serial.print(F("[WIFI]     SSID: "));
       Serial.println(WiFi.SSID());
       Serial.print(F("[WIFI]     IP Address: "));
@@ -3348,7 +3378,11 @@ void handleWiFiProvisioning() {
       Serial.println(F("==================================================="));
 
       showMessage("WiFi Connected! ", "Portal Closing  ");
-      delay(1800);
+      unsigned long waitFlush = millis();
+      while (millis() - waitFlush < 1200) {
+        wm.process();
+        delay(50);
+      }
 
       stopProvisioningPortal();
       startDashboardServer();
@@ -3359,23 +3393,60 @@ void handleWiFiProvisioning() {
       Serial.println(F("[WIFI]     Connection FAILED with submitted credentials! Portal remains open."));
       Serial.println(F("---------------------------------------------------"));
       showMessage("WiFi Conn Failed", "Try Again...    ");
-      delay(2000);
+      unsigned long waitFail = millis();
+      while (millis() - waitFail < 1800) {
+        wm.process();
+        delay(50);
+      }
       showWiFiConnectionErrorLCD();
+    } else if (!manualPortalRequested && WiFi.softAPgetStationNum() == 0 &&
+               (millis() - lastPortalAutoRetryTime >= PORTAL_AUTO_RETRY_INTERVAL_MS)) {
+      // No device is attached to SoftAP: silently try known Wi-Fi in background so AP closes automatically when router returns
+      lastPortalAutoRetryTime = millis();
+      static bool tryNvsNext = false;
+      xSemaphoreTake(nvsMutex, portMAX_DELAY);
+      String provSSID = wifiPrefs.getString("ssid", "");
+      String provPass = wifiPrefs.getString("pass", "");
+      xSemaphoreGive(nvsMutex);
+
+      const char* targetSsid = WIFI_SSID;
+      const char* targetPass = WIFI_PASSWORD;
+      if (tryNvsNext && provSSID.length() > 0 && provSSID != WIFI_SSID) {
+        targetSsid = provSSID.c_str();
+        targetPass = provPass.c_str();
+      }
+      tryNvsNext = !tryNvsNext;
+
+      Serial.print(F("[PORTAL]   No AP clients attached; background-checking \""));
+      Serial.print(targetSsid);
+      Serial.println(F("\"..."));
+      WiFi.mode(WIFI_AP_STA);
+      WiFi.begin(targetSsid, targetPass);
     }
   } else {
     // Portal is not active. Monitor Wi-Fi connection health.
     if (WiFi.status() != WL_CONNECTED) {
       if (wifiDisconnectedStartTime == 0) {
         wifiDisconnectedStartTime = millis();
-        Serial.println(F("[WIFI]     Wi-Fi disconnected! Starting 10s reconnection grace period..."));
-      } else if (millis() - wifiDisconnectedStartTime >= WIFI_DISCONNECT_GRACE_PERIOD_MS) {
-        Serial.println(F("[WIFI]     Wi-Fi offline > 10 seconds! Network appears unavailable."));
-        startProvisioningPortal();
+        gracePeriodReconnectAttempted = false;
+        Serial.println(F("[WIFI]     Wi-Fi disconnected! Starting 30s reconnection grace period..."));
+      } else {
+        unsigned long offlineMs = millis() - wifiDisconnectedStartTime;
+        if (!gracePeriodReconnectAttempted && offlineMs >= (WIFI_DISCONNECT_GRACE_PERIOD_MS / 2)) {
+          gracePeriodReconnectAttempted = true;
+          Serial.println(F("[WIFI]     Still offline after 15s; trying fallback Wi-Fi reconnect..."));
+          WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+        } else if (offlineMs >= WIFI_DISCONNECT_GRACE_PERIOD_MS) {
+          Serial.println(F("[WIFI]     Wi-Fi offline > 30 seconds! Network appears unavailable."));
+          startProvisioningPortal();
+        }
       }
     } else {
       if (wifiDisconnectedStartTime != 0) {
         wifiDisconnectedStartTime = 0;
+        gracePeriodReconnectAttempted = false;
         Serial.println(F("[WIFI]     Wi-Fi connection restored during grace period!"));
+        WiFi.setSleep(false);
       }
     }
   }
@@ -5797,6 +5868,9 @@ void setup() {
   Serial.begin(SERIAL_BAUD);
   delay(500); // Allow USB serial link to stabilize
 
+  Serial.print(F("[BOOT]     Reset Reason Code: "));
+  Serial.println((int)esp_reset_reason());
+
   // Initialize Task Watchdog with an extended 30-second window and disable panic reset during cryptographic operations
   esp_task_wdt_init(30, false);
 
@@ -6041,6 +6115,8 @@ void checkSerialCommands() {
           serialOutput = "[WIFI-INFO] Wi-Fi Status: " + String(WiFi.status() == WL_CONNECTED ? "CONNECTED" : "DISCONNECTED") + ", SSID: '" + WiFi.SSID() + "', Provisioned: '" + pSSID + "', Portal: " + (captivePortalRunning ? "ACTIVE" : "INACTIVE");
         } else if (cmd == "portal") {
           Serial.println(F("[SERIAL]   Manual trigger: Starting Captive Portal 'ShelfSense-Setup'..."));
+          WiFi.disconnect(false, true);
+          manualPortalRequested = true;
           startProvisioningPortal();
           actionSummary = "Manually triggered Wi-Fi Provisioning Captive Portal ('ShelfSense-Setup').";
           serialOutput = "[PORTAL] Captive Portal started manually on 'ShelfSense-Setup' @ http://192.168.4.1.";
@@ -6052,7 +6128,8 @@ void checkSerialCommands() {
           xSemaphoreGive(nvsMutex);
           wm.resetSettings();
           Serial.println(F("[SERIAL]   Provisioned Wi-Fi erased from ROM. Launching Captive Portal 'ShelfSense-Setup'..."));
-          WiFi.disconnect(true);
+          WiFi.disconnect(true, true);
+          manualPortalRequested = true;
           startProvisioningPortal();
           actionSummary = "Erased provisioned Wi-Fi credentials from NVS ROM and triggered Captive Portal 'ShelfSense-Setup'.";
           serialOutput = "[PORTAL] Erased provisioned Wi-Fi from ROM; started Captive Portal 'ShelfSense-Setup'.";
