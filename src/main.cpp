@@ -4788,7 +4788,7 @@ bool compareAndSyncRoster(bool isBoot, bool &outDiffDetected) {
     }
     Serial.println(F("[AUTH-SYNC] Sending GET collection request to Firestore..."));
     Serial.printf("[HEAP] Free: %u | Max Alloc: %u\n", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
-    bool getOk = Firebase.Firestore.listDocuments(&fbdo, FIREBASE_PROJECT_ID, "", FIRESTORE_STUDENTS, 20, pageToken, "", "", false);
+    bool getOk = Firebase.Firestore.listDocuments(&fbdo, FIREBASE_PROJECT_ID, "", FIRESTORE_STUDENTS, 20, pageToken.c_str(), "", "", false);
     int httpCode = fbdo.httpCode();
     String payload = "";
     String errorReason = "";
@@ -5033,7 +5033,7 @@ bool compareAndSyncBooks(bool isBoot, bool &outDiffDetected) {
       break;
     }
     Serial.println(F("[BOOK-SYNC] Sending GET collection request to Firestore (book_names)..."));
-    bool getOk = Firebase.Firestore.listDocuments(&fbdo, FIREBASE_PROJECT_ID, "", FIRESTORE_BOOKS, 20, pageToken, "", "", false);
+    bool getOk = Firebase.Firestore.listDocuments(&fbdo, FIREBASE_PROJECT_ID, "", FIRESTORE_BOOKS, 20, pageToken.c_str(), "", "", false);
     int httpCode = fbdo.httpCode();
     String payload = "";
     String errorReason = "";
