@@ -2861,7 +2861,9 @@ void stopProvisioningPortal() {
   if (wm.getConfigPortalActive()) {
     wm.stopConfigPortal();
   }
-  WiFi.softAPdisconnect(true);
+  if ((WiFi.getMode() & WIFI_AP) != 0) {
+    WiFi.softAPdisconnect(false);
+  }
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
   WiFi.setAutoReconnect(true);
@@ -2880,11 +2882,14 @@ bool connectStaWithTimeout(const char* ssid, const char* pass, uint32_t timeoutM
   Serial.print(ssid);
   Serial.println(F("\"..."));
 
-  WiFi.disconnect(false, true);
-  delay(150);
   WiFi.mode(WIFI_STA);
+  if (WiFi.status() == WL_CONNECTED) {
+    WiFi.disconnect(false);
+    delay(150);
+  }
   WiFi.setSleep(false);
   WiFi.setAutoReconnect(true);
+  WiFi.setMinSecurity((pass && pass[0] != '\0') ? WIFI_AUTH_WPA_PSK : WIFI_AUTH_OPEN);
   WiFi.begin(ssid, pass);
 
   unsigned long startWait = millis();
@@ -2910,9 +2915,8 @@ bool connectStaWithTimeout(const char* ssid, const char* pass, uint32_t timeoutM
 
 // Proactive Wi-Fi connection with fallback to hardcoded WIFI_SSID & Captive Portal
 void initWiFiConnection() {
-  // Never persist SoftAP/STA mode flags into ESP32 nvs.net80211; credentials live in wifiPrefs & secrets.h
+  // Never start SoftAP before trying STA Wi-Fi; keep RF config in RAM so AP never persists across reboots
   WiFi.persistent(false);
-  WiFi.softAPdisconnect(true);
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
   WiFi.setAutoReconnect(true);
