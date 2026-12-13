@@ -5101,12 +5101,12 @@ bool compareAndSyncBooks(bool isBoot, bool &outDiffDetected) {
           }
           bookTitle.trim();
 
-          static const char* const shelfFieldNames[] = {"shelf", "shelfNumber", "shelf_number", "shelfNo"};
-          static const char* const rackFieldNames[]  = {"rack", "rackNumber", "rack_number", "rackNo"};
+          static const char* const shelfFieldNames[] = {"shelf"};
+          static const char* const rackFieldNames[]  = {"rack"};
           bool shelfFound = false;
           bool rackFound  = false;
-          uint8_t shelf = parseFirestoreIntField(docJson, shelfFieldNames, 4, 1, shelfFound);
-          uint8_t rack  = parseFirestoreIntField(docJson, rackFieldNames, 4, 1, rackFound);
+          uint8_t shelf = parseFirestoreIntField(docJson, shelfFieldNames, 1, 1, shelfFound);
+          uint8_t rack  = parseFirestoreIntField(docJson, rackFieldNames, 1, 1, rackFound);
 
           // Active parsing
           bool isActive = true;
