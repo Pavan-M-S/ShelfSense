@@ -342,14 +342,6 @@ const ShelfZone shelfZones[] = {
 };
 const size_t NUM_SHELF_ZONES = sizeof(shelfZones) / sizeof(shelfZones[0]);
 
-// Structure modeling a registered library book
-struct Book {
-  const char* title;    // Book title
-  const char* uid;      // RFID tag UID in uppercase HEX without spaces
-  uint8_t shelf;        // Assigned shelf number
-  uint8_t rack;         // Assigned rack number
-};
-
 // Structure modeling a Firestore log event for background asynchronous queueing
 struct FirestoreLogEvent {
   char docId[32];       // Formatted Document ID without spaces or colons: "YYYY-MM-DD_HHMMSS"
@@ -384,19 +376,11 @@ struct CommandLogItem {
 static std::vector<CommandLogItem*> pendingCommandLogs;
 
 // -----------------------------------------------------------------------------------------
-// DATABASE ENTRIES: Registered Library Books
-// Note: Student roster is dynamically loaded via Offline-First Cloud Cache Architecture
-// (Firestore collection 'student_names' synchronized to ESP32 NVS namespace "students")
+// DATABASE ENTRIES: Cloud-Synced Catalog Architecture
+// Note: Both student roster ('student_names' -> NVS "students") and book catalog
+// ('book_names' -> NVS "books", including title, shelf, rack, and active) are loaded
+// dynamically from Google Cloud Firestore without hardcoded fallback records.
 // -----------------------------------------------------------------------------------------
-
-// Database of registered books: { "Book Title", "RFID UID", Shelf Number, Rack Number }
-const Book registeredBooks[] = {
-  { "Geronimo Stilton - Journey to the Center of the Earth", "F10F7E05", 2, 1 }, // Shelf 2, Rack 1
-  { "Geronimo Stilton - The Great Adventure","8DC0FA6B", 4, 3 }  // Shelf 4, Rack 3
-};
-
-// Constant for book database sizing
-const size_t NUM_BOOKS = sizeof(registeredBooks) / sizeof(registeredBooks[0]);
 
 // =========================================================================================
 // SECTION 4: SERIAL LOGGING & DIAGNOSTIC HELPERS
@@ -3760,27 +3744,10 @@ bool getBookFromROM(const char* uid, BookRecord& outRecord) {
         }
       }
     }
-    // Fallback if unexpected format
-    strncpy(outRecord.title, val.c_str(), sizeof(outRecord.title) - 1);
-    outRecord.title[sizeof(outRecord.title) - 1] = '\0';
-    outRecord.shelf = 1;
-    outRecord.rack = 1;
-    outRecord.active = true;
-    return true;
-  }
-
-  // Fallback to static registeredBooks array if not in REST mode and not found in bookPrefs
-  if (!systemRestMode) {
-    for (size_t i = 0; i < NUM_BOOKS; i++) {
-      if (strcasecmp(registeredBooks[i].uid, cleanUID.c_str()) == 0) {
-        strncpy(outRecord.title, registeredBooks[i].title, sizeof(outRecord.title) - 1);
-        outRecord.title[sizeof(outRecord.title) - 1] = '\0';
-        outRecord.shelf = registeredBooks[i].shelf;
-        outRecord.rack = registeredBooks[i].rack;
-        outRecord.active = true;
-        return true;
-      }
-    }
+    Serial.print(F("[BOOK-ROM] WARN: Malformed NVS entry for UID ["));
+    Serial.print(cleanUID);
+    Serial.println(F("]; ignoring record."));
+    return false;
   }
 
   return false;
@@ -4990,6 +4957,41 @@ bool syncStudentsFromCloud() {
   return compareAndSyncRoster(true /* isBoot */, unused);
 }
 
+// Parses a small integer field (e.g. shelf/rack) from a Firestore REST document across candidate field names
+uint8_t parseFirestoreIntField(FirebaseJson& docJson, const char* const* fieldNames, size_t count, uint8_t defaultVal, bool& outFound) {
+  outFound = false;
+  FirebaseJsonData fieldData;
+  char path[64];
+
+  for (size_t i = 0; i < count; i++) {
+    snprintf(path, sizeof(path), "fields/%s/integerValue", fieldNames[i]);
+    if (docJson.get(fieldData, path) && fieldData.success) {
+      long v = fieldData.intValue;
+      outFound = true;
+      return (uint8_t)((v < 0) ? 0 : (v > 255 ? 255 : v));
+    }
+
+    snprintf(path, sizeof(path), "fields/%s/doubleValue", fieldNames[i]);
+    if (docJson.get(fieldData, path) && fieldData.success) {
+      long v = (long)fieldData.doubleValue;
+      outFound = true;
+      return (uint8_t)((v < 0) ? 0 : (v > 255 ? 255 : v));
+    }
+
+    snprintf(path, sizeof(path), "fields/%s/stringValue", fieldNames[i]);
+    if (docJson.get(fieldData, path) && fieldData.success) {
+      String s = fieldData.stringValue;
+      s.trim();
+      if (s.length() > 0) {
+        long v = s.toInt();
+        outFound = true;
+        return (uint8_t)((v < 0) ? 0 : (v > 255 ? 255 : v));
+      }
+    }
+  }
+  return defaultVal;
+}
+
 // Periodic (every 20s) & Boot-Time Book Catalog Synchronization with Diff Detection
 // First reads ROM, then reads Firestore 'book_names'. If differences exist, updates ROM.
 bool compareAndSyncBooks(bool isBoot, bool &outDiffDetected) {
@@ -5099,27 +5101,12 @@ bool compareAndSyncBooks(bool isBoot, bool &outDiffDetected) {
           }
           bookTitle.trim();
 
-          // Shelf parsing
-          uint8_t shelf = 1;
-          FirebaseJsonData shelfData;
-          if (docJson.get(shelfData, "fields/shelf/integerValue") && shelfData.success) {
-            shelf = (uint8_t)shelfData.intValue;
-          } else if (docJson.get(shelfData, "fields/shelf/stringValue") && shelfData.success) {
-            shelf = (uint8_t)shelfData.stringValue.toInt();
-          } else if (docJson.get(shelfData, "fields/shelfNumber/integerValue") && shelfData.success) {
-            shelf = (uint8_t)shelfData.intValue;
-          }
-
-          // Rack parsing
-          uint8_t rack = 1;
-          FirebaseJsonData rackData;
-          if (docJson.get(rackData, "fields/rack/integerValue") && rackData.success) {
-            rack = (uint8_t)rackData.intValue;
-          } else if (docJson.get(rackData, "fields/rack/stringValue") && rackData.success) {
-            rack = (uint8_t)rackData.stringValue.toInt();
-          } else if (docJson.get(rackData, "fields/rackNumber/integerValue") && rackData.success) {
-            rack = (uint8_t)rackData.intValue;
-          }
+          static const char* const shelfFieldNames[] = {"shelf", "shelfNumber", "shelf_number", "shelfNo"};
+          static const char* const rackFieldNames[]  = {"rack", "rackNumber", "rack_number", "rackNo"};
+          bool shelfFound = false;
+          bool rackFound  = false;
+          uint8_t shelf = parseFirestoreIntField(docJson, shelfFieldNames, 4, 1, shelfFound);
+          uint8_t rack  = parseFirestoreIntField(docJson, rackFieldNames, 4, 1, rackFound);
 
           // Active parsing
           bool isActive = true;
@@ -5157,6 +5144,11 @@ bool compareAndSyncBooks(bool isBoot, bool &outDiffDetected) {
             uid.toUpperCase();
 
             if (uid.length() > 0 && bookTitle.length() > 0) {
+              if (!shelfFound || !rackFound) {
+                Serial.print(F("[BOOK-SYNC] WARN: Book UID "));
+                Serial.print(uid);
+                Serial.println(F(" is missing integer 'shelf' or 'rack' in Firestore; defaulting missing field to 1."));
+              }
               BookEntry e;
               e.uid = uid;
               e.title = bookTitle;
@@ -5392,26 +5384,12 @@ bool verifyStudentWithCache(const char* uid, char* outName, size_t maxLen) {
   return false;
 }
 
-// Searches registered books for UID. Returns index if found, -1 if not found
+// Searches ROM book cache for UID. Returns 0 if found, -1 if not found
 int findBookIndex(const char* uid) {
-  Serial.print(F("[LOOKUP]   Searching library database for book UID ["));
+  Serial.print(F("[LOOKUP]   Searching ROM book cache for UID ["));
   Serial.print(uid);
   Serial.println(F("]..."));
 
-  // Check static registeredBooks array
-  for (size_t i = 0; i < NUM_BOOKS; i++) {
-    if (strcasecmp(registeredBooks[i].uid, uid) == 0) {
-      Serial.print(F("[LOOKUP]   Match found in catalog! Book: \""));
-      Serial.print(registeredBooks[i].title);
-      Serial.print(F("\" -> Shelf "));
-      Serial.print(registeredBooks[i].shelf);
-      Serial.print(F(", Rack "));
-      Serial.println(registeredBooks[i].rack);
-      return (int)i;
-    }
-  }
-
-  // Also check dynamic ROM cache
   BookRecord rec;
   if (getBookFromROM(uid, rec)) {
     Serial.print(F("[LOOKUP]   Match found in ROM cache! Book: \""));
