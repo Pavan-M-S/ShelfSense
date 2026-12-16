@@ -84,6 +84,8 @@
  *            |              | & RAM retry buffers waiting for Firestore upload (no LCD).
  *            | flushpending | Flush Pending Now: Immediately drains offline ROM logs, command
  *            |              | retry buffer, and pending cloud syncs on Core 0 (no LCD).
+ *            | logsync      | Manual Log Sync: Immediately uploads pending offline & RAM logs
+ *            |              | to Firebase ('library_logs/records' & 'commands-log') [NO LCD].
  *  ----------+--------------+--------------------------------------------------------------
  *   Combined | rom          | Inspect Persistent ROM: Dumps both students and books, offline logs,
  *   (Both)   |              | free heap RAM, and Wi-Fi link status.
@@ -732,6 +734,7 @@ void dumpTaskManagerAll();
 void dumpPendingTasks(String& summaryOut);
 void dumpPendingLogsDetail(String& summaryOut);
 bool triggerFlushPendingTasks(String& summaryOut);
+bool triggerManualLogSync(String& summaryOut);
 void printPeriodicFullTime();
 String captureDetailedStateSummary();
 void queueCommandLog(const String& cmd,
@@ -1733,6 +1736,8 @@ void printAllCommandsHelp() {
   Serial.println(F("                   (Aliases: 'offlogs', 'queues')"));
   Serial.println(F("    flushpending : Immediately drain offline ROM logs, command queue & cloud sync [NO LCD]."));
   Serial.println(F("                   (Aliases: 'flush', 'runpending')"));
+  Serial.println(F("    logsync      : Manually sync & upload pending logs to Firebase right now [NO LCD]."));
+  Serial.println(F("                   (Alias: 'synclogs')"));
   Serial.println();
   Serial.println(F("  COMBINED ROM & CLOUD SYNC (STUDENTS + BOOKS):"));
   Serial.println(F("    rom          : Inspect all NVS ROM data (students, books, offline logs, RAM)."));
@@ -5509,6 +5514,42 @@ bool triggerFlushPendingTasks(String& summaryOut) {
                ", Online=" + String((WiFi.status() == WL_CONNECTED && firebaseReadyState) ? "YES" : "NO");
   return true;
 }
+
+// Immediately triggers manual upload of pending offline/RAM logs to Firebase without changing ROM catalogs (No LCD)
+bool triggerManualLogSync(String& summaryOut) {
+  UBaseType_t fqWaiting = (firestoreQueue != NULL) ? uxQueueMessagesWaiting(firestoreQueue) : 0;
+  UBaseType_t cqWaiting = (commandLogQueue != NULL) ? uxQueueMessagesWaiting(commandLogQueue) : 0;
+
+  xSemaphoreTake(nvsMutex, portMAX_DELAY);
+  uint16_t offCount = offlineLogsPrefs.getUShort("count", 0);
+  xSemaphoreGive(nvsMutex);
+
+  size_t cmdBufCount = 0;
+  if (pendingCmdMutex != NULL) xSemaphoreTake(pendingCmdMutex, portMAX_DELAY);
+  cmdBufCount = pendingCommandLogs.size();
+  if (pendingCmdMutex != NULL) xSemaphoreGive(pendingCmdMutex);
+
+  bool onlineReady = (WiFi.status() == WL_CONNECTED && firebaseReadyState);
+  triggerFlushOfflineLogs = true;
+
+  Serial.println(F("---------------------------------------------------"));
+  Serial.println(F("[LOG-SYNC] Manual Firebase Log Sync ('logsync') triggered!"));
+  Serial.print(F("           Offline ROM logs ('off_logs') : ")); Serial.println(offCount);
+  Serial.print(F("           RAM firestoreQueue waiting    : ")); Serial.println(fqWaiting);
+  Serial.print(F("           RAM commandLogQueue / retry   : "));
+  Serial.print(cqWaiting); Serial.print(F(" / ")); Serial.println(cmdBufCount);
+  Serial.print(F("           Firebase Status               : "));
+  Serial.println(onlineReady ? F("READY (Uploading all logs to Firebase now)") : F("OFFLINE / NOT READY (Queued to upload once connected)"));
+  Serial.println(F("---------------------------------------------------"));
+
+  addDashboardLog("CLOUD", "LOG-SYNC", onlineReady ? "Manual log sync to Firebase triggered" : "Manual log sync queued (offline)");
+  summaryOut = "[LOG-SYNC] OffROM=" + String(offCount) +
+               ", FSQueue=" + String(fqWaiting) +
+               ", CmdQueue=" + String(cqWaiting) +
+               ", CmdRetry=" + String(cmdBufCount) +
+               ", Firebase=" + String(onlineReady ? "READY" : "OFFLINE");
+  return true;
+}
 // First reads ROM, then reads Firestore 'student_names'. If differences exist, updates ROM.
 bool compareAndSyncRoster(bool isBoot, bool &outDiffDetected) {
   outDiffDetected = false;
@@ -7103,6 +7144,7 @@ void setup() {
   Serial.println(F("           - 'pending'      : Show all pending background tasks, sync flags & queues [NO LCD]"));
   Serial.println(F("           - 'pendinglogs'  : Inspect pending offline ROM logs & RAM retry queues [NO LCD]"));
   Serial.println(F("           - 'flushpending' : Immediately drain pending offline logs & cloud syncs [NO LCD]"));
+  Serial.println(F("           - 'logsync'      : Manually sync & upload pending logs to Firebase [NO LCD]"));
   Serial.println(F("           Combined (Both):"));
   Serial.println(F("           - 'rom'     : Inspect all persistent ROM (students, books, logs & RAM)"));
   Serial.println(F("           - 'upt'     : Force immediate on-demand Firestore sync of both"));
@@ -7163,6 +7205,10 @@ void checkSerialCommands() {
         } else if (normCmd == "flushpending" || normCmd == "flush" || normCmd == "runpending") {
           triggerFlushPendingTasks(serialOutput);
           actionSummary = "Immediately triggered Core 0 flush for pending offline logs, command retry buffer, and queued cloud syncs without touching LCD.";
+          execStatus = "TRIGGERED";
+        } else if (normCmd == "logsync" || normCmd == "synclogs" || normCmd == "uploadlogs") {
+          triggerManualLogSync(serialOutput);
+          actionSummary = "Manually triggered immediate upload of all pending offline and RAM logs to Firebase without touching LCD.";
           execStatus = "TRIGGERED";
 
         // 1. ROM Inspection Commands
@@ -7359,13 +7405,13 @@ void checkSerialCommands() {
           Serial.print(serialBuffer);
           Serial.println(F("'. Type 'com' for full descriptions. Supported commands:"));
           Serial.println(F("         Help/Tests: 'com', 'testall', 'testled', 'testgreen', 'testred', 'teststrip', 'testbuzzer', 'testlcd', 'testserial', 'testrfid', 'testswitches', 'testinternet'"));
-          Serial.println(F("         System:     'all', 'pending', 'pendinglogs', 'flushpending'"));
+          Serial.println(F("         System:     'all', 'pending', 'pendinglogs', 'flushpending', 'logsync'"));
           Serial.println(F("         Combined:   'rom', 'upt', 'clr', 'clrupt'"));
           Serial.println(F("         Students:   'roms', 'upts', 'clrs', 'clrupts'"));
           Serial.println(F("         Books:      'romb', 'uptb', 'clrb', 'clruptb'"));
           Serial.println(F("         Wi-Fi:      'wifi', 'portal', 'clrwifi'"));
           actionSummary = "Unrecognized command received in Serial CLI.";
-          serialOutput = "[SERIAL] Unknown command: '" + serialBuffer + "'. Type 'com' for full list. Supported: com, testall, testled, testgreen, testred, teststrip, testbuzzer, testlcd, testserial, testrfid, testswitches, testinternet, all, pending, pendinglogs, flushpending, rom, roms, romb, upt, upts, uptb, clr, clrs, clrb, clrupt, clrupts, clruptb, wifi, portal, clrwifi.";
+          serialOutput = "[SERIAL] Unknown command: '" + serialBuffer + "'. Type 'com' for full list. Supported: com, testall, testled, testgreen, testred, teststrip, testbuzzer, testlcd, testserial, testrfid, testswitches, testinternet, all, pending, pendinglogs, flushpending, logsync, rom, roms, romb, upt, upts, uptb, clr, clrs, clrb, clrupt, clrupts, clruptb, wifi, portal, clrwifi.";
           execStatus = "UNKNOWN_COMMAND";
         }
 

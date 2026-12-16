@@ -175,6 +175,7 @@ ShelfSense provides a non-blocking interactive command-line interface directly o
 | `pending` *(or `pendingtasks`, `tasks`)* | **Pending Background Tasks & Timers**: Displays active session timers, next `20s` auto-sync countdown, pending cloud sync flags, RAM queues (`firestoreQueue`, `commandLogQueue`, `pendingCommandLogs`), offline ROM buffer count, portal grace status, and live FreeRTOS OS task states (`[NO LCD]`). |
 | `pendinglogs` *(or `offlogs`, `queues`)* | **Inspect Pending Upload Logs**: Itemizes every pending entry waiting in NVS `"off_logs"` (target subcollection, `docId`, `eventType`, student, book, shelf/rack) and buffered command retry logs (`[NO LCD]`). |
 | `flushpending` *(or `flush`, `runpending`)* | **Flush Pending Queues Now**: Immediately signals Core 0 to drain offline ROM logs, buffered command logs, and pending student/book cloud syncs (`[NO LCD]`). |
+| `logsync` *(or `synclogs`, `uploadlogs`)* | **Manual Firebase Log Sync**: Immediately dispatches Core 0 to upload all pending offline NVS (`"off_logs"`) and RAM queued logs to Firebase (`[NO LCD]`). |
 
 ### 0b. Hardware & Connectivity Test Commands
 Only LED, strip, and buzzer commands show test status on the 16x2 LCD (`[LCD ON]`); all internal/sensor/network tests stay strictly on Serial + Firestore `commands-log` (`[NO LCD]`):
