@@ -555,6 +555,21 @@ void queueFirestoreLog(const char* eventType,
 
   getCurrentTimestamps(logEvent.timestamp, sizeof(logEvent.timestamp), logEvent.docId, sizeof(logEvent.docId));
 
+  // Ensure unique docId if multiple Firestore events occur within the same second
+  static char lastFsDocId[32] = "";
+  static uint16_t fsDupSeq = 0;
+  if (strcmp(logEvent.docId, lastFsDocId) == 0) {
+    fsDupSeq++;
+    char dedupId[32];
+    snprintf(dedupId, sizeof(dedupId), "%.25s_%u", lastFsDocId, (unsigned int)fsDupSeq);
+    strncpy(logEvent.docId, dedupId, sizeof(logEvent.docId) - 1);
+    logEvent.docId[sizeof(logEvent.docId) - 1] = '\0';
+  } else {
+    strncpy(lastFsDocId, logEvent.docId, sizeof(lastFsDocId) - 1);
+    lastFsDocId[sizeof(lastFsDocId) - 1] = '\0';
+    fsDupSeq = 0;
+  }
+
   strncpy(logEvent.eventType,   eventType   ? eventType   : "", sizeof(logEvent.eventType)   - 1);
   strncpy(logEvent.studentName, studentName ? studentName : "", sizeof(logEvent.studentName) - 1);
   strncpy(logEvent.studentUID,  studentUID  ? studentUID  : "", sizeof(logEvent.studentUID)  - 1);
@@ -577,7 +592,7 @@ void queueFirestoreLog(const char* eventType,
   }
 
   char dashMsg[128];
-  snprintf(dashMsg, sizeof(dashMsg), "%s | Student:%s | Book:%s",
+  snprintf(dashMsg, sizeof(dashMsg), "%.19s | Student:%.44s | Book:%.44s",
            logEvent.eventType,
            logEvent.studentName[0] ? logEvent.studentName : "-",
            logEvent.bookTitle[0] ? logEvent.bookTitle : "-");
@@ -806,8 +821,17 @@ void flushOfflineLogsFromROM() {
       Serial.print(httpCode);
       Serial.print(F(" | Reason: "));
       Serial.println(errorReason);
-      Serial.println(F(". Stopping flush for next retry."));
-      break;
+      fbdo.clear();
+      if (httpCode == 409 || httpCode == 400) {
+        Serial.println(F(" (Already exists or invalid doc; dropping from ROM queue to unblock newer logs.)"));
+        xSemaphoreTake(nvsMutex, portMAX_DELAY);
+        offlineLogsPrefs.remove(key.c_str());
+        xSemaphoreGive(nvsMutex);
+        syncedCount++;
+      } else {
+        Serial.println(F(". Stopping flush for next retry."));
+        break;
+      }
     }
 
     vTaskDelay(pdMS_TO_TICKS(50));
@@ -3110,6 +3134,7 @@ body{background:radial-gradient(circle at 15% 0%,#1e1b4b 0%,#060913 55%,#020617 
       <div class="filters">
         <button class="fbtn active" onclick="setFilter('ALL',this)">ALL</button>
         <button class="fbtn" onclick="setFilter('RFID',this)">RFID</button>
+        <button class="fbtn" onclick="setFilter('SENSOR',this)">SWITCHES</button>
         <button class="fbtn" onclick="setFilter('SYSTEM',this)">SYSTEM</button>
         <button class="fbtn" onclick="setFilter('CLOUD',this)">CLOUD</button>
         <button class="fbtn" onclick="setFilter('COMMAND',this)">COMMANDS</button>
@@ -3139,7 +3164,7 @@ function renderLogs(logs){
   const filtered=(logs||[]).filter(l=>curFilter==='ALL'||l.cat===curFilter);
   if(!filtered.length){box.innerHTML='<div class="logrow"><span class="lmsg">No logs in this category yet.</span></div>';return;}
   box.innerHTML=filtered.map(l=>{
-    let c=l.cat==='ERROR'?'#f87171':(l.cat==='RFID'?'#34d399':(l.cat==='COMMAND'?'#fbbf24':'#a5b4fc'));
+    let c=l.cat==='ERROR'?'#f87171':(l.cat==='RFID'?'#34d399':(l.cat==='SENSOR'?'#22d3ee':(l.cat==='COMMAND'?'#fbbf24':'#a5b4fc')));
     return `<div class="logrow"><span class="ltime">${esc(l.time)}</span><span class="lcat" style="color:${c}">${esc(l.cat)}</span><span class="ltag">${esc(l.tag)}</span><span class="lmsg">${esc(l.msg)}</span></div>`;
   }).join('');
 }
@@ -4081,12 +4106,11 @@ void updateLimitSwitches() {
 
     if ((nowMs - limitSwitches[i].lastChangeMs) >= LIMIT_SW_DEBOUNCE_MS &&
         reading != limitSwitches[i].present) {
-      limitSwitches[i].present = reading;
-
       char bookTitle[128] = "";
       char bookUid[32] = "";
       bool mapped = false;
       portENTER_CRITICAL(&limitSwMux);
+      limitSwitches[i].present = reading;
       mapped = limitSwitches[i].hasMappedBook;
       if (mapped) {
         strncpy(bookTitle, limitSwitches[i].mappedBookTitle, sizeof(bookTitle) - 1);
@@ -4115,7 +4139,7 @@ void updateLimitSwitches() {
       Serial.println(reading ? F(" -> BOOK PLACED (PRESSED/LOW)") : F(" -> BOOK REMOVED (EMPTY/HIGH)"));
 
       char logMsg[128];
-      snprintf(logMsg, sizeof(logMsg), "SW#%u(G%u S%uR%u#%u) %s -> %s",
+      snprintf(logMsg, sizeof(logMsg), "SW#%u(G%u S%uR%u#%u) %.64s -> %s",
                (unsigned int)limitSwitches[i].id,
                (unsigned int)limitSwitches[i].pin,
                (unsigned int)limitSwitches[i].shelf,
@@ -4560,6 +4584,7 @@ void executeCleanResetAndSyncBooks() {
   bookPrefs.clear();
   xSemaphoreGive(nvsMutex);
   clearActiveSessionStateOnly();
+  refreshBookSwitchMappings();
 
   if (WiFi.status() != WL_CONNECTED) {
     Serial.println(F("[CLRUPTB]   WARN: Wi-Fi currently disconnected. Sync will begin upon link connect."));
@@ -5126,7 +5151,7 @@ bool compareAndSyncRoster(bool isBoot, bool &outDiffDetected) {
       break;
     }
     Serial.println(F("[AUTH-SYNC] Sending GET collection request to Firestore..."));
-    Serial.printf("[HEAP] Free: %u | Max Alloc: %u\n", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+    Serial.printf("[HEAP] Free: %lu | Max Alloc: %lu\n", (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMaxAllocHeap());
     bool getOk = Firebase.Firestore.listDocuments(&fbdo, FIREBASE_PROJECT_ID, "", FIRESTORE_STUDENTS, 20, pageToken.c_str(), "", "", false);
     int httpCode = fbdo.httpCode();
     String payload = "";
@@ -6007,9 +6032,15 @@ void handleBookScan(const char* uid) {
                       foundBook.rack,
                       note);
 
-    // Display book title + "Shelf:X  Rack:Y" on 16x2 LCD and hold LED zone lit for guidance
+    // Display book title + "Shelf:X  Rack:Y" on 16x2 LCD and hold LED zone lit for 8s
+    // Keep limit switches and LAN dashboard responsive during guidance window
     displayBookLocationGuidance(foundBook.title, foundBook.shelf, foundBook.rack);
-    delay(8000);
+    unsigned long guideStart = millis();
+    while (millis() - guideStart < 8000) {
+      updateLimitSwitches();
+      handleDashboardServer();
+      delay(50);
+    }
 
     // Turn off LED strip, schedule immediate post-round sync, and reset to ready state
     clearLedStrip();
