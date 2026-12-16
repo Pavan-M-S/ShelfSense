@@ -144,6 +144,7 @@
 #include <vector>
 #include <algorithm>
 #include "secrets.h"
+#include "shelf_mapping.h"
 
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
 // ESP-IDF v5+ Task Watchdog compatibility overload
@@ -186,14 +187,7 @@ inline esp_err_t esp_task_wdt_init(uint32_t timeout_sec, bool panic) {
 #define LED_STRIP_PIN         13      // Data In (DIN) pin for WS2812B LED strip
 #define NUM_LEDS              60      // Total LEDs on strip (indices 0-59)
 #define LED_STRIP_BRIGHTNESS  60      // Safe brightness cap (0-255) for MB102 breadboard power supply
-
-// Book Presence Limit Switches (4 Test Switches, wired COM->GND / NO->GPIO with internal INPUT_PULLUP)
-#define LIMIT_SW_1_PIN        32      // Shelf 1 (Left), Rack 1 (Bottom), Book Slot 1
-#define LIMIT_SW_2_PIN        33      // Shelf 1 (Left), Rack 1 (Bottom), Book Slot 2
-#define LIMIT_SW_3_PIN        14      // Shelf 1 (Left), Rack 1 (Bottom), Book Slot 3
-#define LIMIT_SW_4_PIN        16      // Shelf 1 (Left), Rack 2 (Top),    Book Slot 1 (1 of 3)
-#define LIMIT_SW_ACTIVE_STATE LOW     // LOW when book presses switch to GND (INPUT_PULLUP)
-#define LIMIT_SW_DEBOUNCE_MS  50      // 50ms mechanical contact debounce window
+// Note: Limit switch pins, LED shelf/rack zones & book-to-switch mappings live in include/shelf_mapping.h
 
 // LCD I2C Configuration
 #define LCD_I2C_ADDR          0x27    // Standard I2C address (0x27 or 0x3F)
@@ -346,49 +340,8 @@ char activeStudentName[128] = "";
 char activeStudentUID[32]   = "";
 char activeLoginTime[25]    = "";
 
-// Structure mapping a physical shelf & rack to a WS2812B LED strip zone
-struct ShelfZone {
-  uint8_t shelf;        // Shelf number
-  uint8_t rack;         // Rack number
-  uint16_t startLed;    // Inclusive start LED index (0..59)
-  uint16_t endLed;      // Inclusive end LED index (0..59)
-};
-
-// 4 shelf/rack zones dividing the 60 LEDs into 15-LED segments:
-// Shelf 1 = Left Side, Shelf 2 = Right Side | Rack 1 = Bottom, Rack 2 = Top
-const ShelfZone shelfZones[] = {
-  { 1, 1,  0, 14 }, // Zone 0: Shelf 1 (Left),  Rack 1 (Bottom) (LEDs  0-14)
-  { 1, 2, 15, 29 }, // Zone 1: Shelf 1 (Left),  Rack 2 (Top)    (LEDs 15-29)
-  { 2, 1, 30, 44 }, // Zone 2: Shelf 2 (Right), Rack 1 (Bottom) (LEDs 30-44)
-  { 2, 2, 45, 59 }  // Zone 3: Shelf 2 (Right), Rack 2 (Top)    (LEDs 45-59)
-};
-const size_t NUM_SHELF_ZONES = sizeof(shelfZones) / sizeof(shelfZones[0]);
-
-// Structure modeling a physical book-presence limit switch (1 switch pointed per book slot)
-struct LimitSwitchSlot {
-  uint8_t id;                   // Switch number (1..4)
-  uint8_t pin;                  // ESP32 GPIO (INPUT_PULLUP)
-  uint8_t shelf;                // 1 = Left, 2 = Right
-  uint8_t rack;                 // 1 = Bottom, 2 = Top
-  uint8_t slot;                 // Slot index within that shelf+rack (1..3)
-  char mappedBookUID[32];       // Mapped Firestore book UID (empty if unmapped)
-  char mappedBookTitle[128];    // Mapped book title (for Serial & Dashboard)
-  bool hasMappedBook;           // True when pointed to a registered book
-  bool rawState;                // Last raw active reading
-  bool present;                 // Debounced book presence (true = pressed/LOW, false = open/HIGH)
-  unsigned long lastChangeMs;   // Last raw state transition timestamp
-};
-
-// Current 4-switch test configuration:
-// - Shelf 1 (Left), Rack 1 (Bottom): 3 book switches (Slots 1-3)
-// - Shelf 1 (Left), Rack 2 (Top):    1 book switch (Slot 1 out of 3)
-LimitSwitchSlot limitSwitches[] = {
-  { 1, LIMIT_SW_1_PIN, 1, 1, 1, "", "", false, false, false, 0 },
-  { 2, LIMIT_SW_2_PIN, 1, 1, 2, "", "", false, false, false, 0 },
-  { 3, LIMIT_SW_3_PIN, 1, 1, 3, "", "", false, false, false, 0 },
-  { 4, LIMIT_SW_4_PIN, 1, 2, 1, "", "", false, false, false, 0 }
-};
-const size_t NUM_LIMIT_SWITCHES = sizeof(limitSwitches) / sizeof(limitSwitches[0]);
+// ShelfZone, shelfZones[], LimitSwitchSlot, limitSwitches[], and BOOK_SWITCH_MAP[]
+// are configured in include/shelf_mapping.h.
 portMUX_TYPE limitSwMux = portMUX_INITIALIZER_UNLOCKED;
 
 // Structure modeling a Firestore log event for background asynchronous queueing
@@ -3977,8 +3930,43 @@ void refreshBookSwitchMappings() {
     newTitles[s][0] = '\0';
   }
 
-  // Pass 1: Honor explicit 'slot'/'switch' assignments from Firestore (1..NUM_LIMIT_SWITCHES)
+  // Pass 1: Honor explicit Book UID <-> Switch overrides defined in include/shelf_mapping.h
+  for (size_t p = 0; p < NUM_BOOK_SWITCH_PINS; p++) {
+    uint8_t swId = BOOK_SWITCH_MAP[p].switchId;
+    const char* rawUid = BOOK_SWITCH_MAP[p].bookUID;
+    if (!rawUid || rawUid[0] == '\0' || swId < 1 || swId > NUM_LIMIT_SWITCHES) continue;
+
+    String pinUid = String(rawUid);
+    pinUid.trim();
+    pinUid.toUpperCase();
+    if (pinUid.length() == 0) continue;
+
+    size_t idx = swId - 1;
+    if (swAssigned[idx]) continue;
+
+    swAssigned[idx] = true;
+    strncpy(newUids[idx], pinUid.c_str(), sizeof(newUids[idx]) - 1);
+    newUids[idx][sizeof(newUids[idx]) - 1] = '\0';
+
+    bool matchedRom = false;
+    for (size_t i = 0; i < books.size(); i++) {
+      if (books[i].uid == pinUid) {
+        bookAssigned[i] = true;
+        matchedRom = true;
+        strncpy(newTitles[idx], books[i].rec.title, sizeof(newTitles[idx]) - 1);
+        newTitles[idx][sizeof(newTitles[idx]) - 1] = '\0';
+        break;
+      }
+    }
+    if (!matchedRom) {
+      strncpy(newTitles[idx], "(Pinned UID)", sizeof(newTitles[idx]) - 1);
+      newTitles[idx][sizeof(newTitles[idx]) - 1] = '\0';
+    }
+  }
+
+  // Pass 2: Honor explicit 'slot'/'switch' assignments from Firestore (1..NUM_LIMIT_SWITCHES)
   for (size_t i = 0; i < books.size(); i++) {
+    if (bookAssigned[i]) continue;
     uint8_t explicitSlot = books[i].rec.slot;
     if (explicitSlot >= 1 && explicitSlot <= NUM_LIMIT_SWITCHES) {
       size_t idx = explicitSlot - 1;
@@ -3993,7 +3981,7 @@ void refreshBookSwitchMappings() {
     }
   }
 
-  // Pass 2: Auto-map remaining books sequentially to free switches matching their (shelf, rack)
+  // Pass 3: Auto-map remaining books sequentially to free switches matching their (shelf, rack)
   for (size_t i = 0; i < books.size(); i++) {
     if (bookAssigned[i]) continue;
     for (size_t s = 0; s < NUM_LIMIT_SWITCHES; s++) {
