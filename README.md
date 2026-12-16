@@ -55,13 +55,13 @@
   - Automatically broadcasts full calendar and clock metrics (Year, Day of Year, Month name and number, Date, Day of Week, 24-hour time, 12-hour time with AM/PM, IST UTC+5:30 offset, ISO-8601, and System Uptime) to the Serial Monitor every 30 seconds.
 - **Dual-Core FreeRTOS Partitioning & Priority Scheduling**:
   - **Core 1 (Real-Time Hardware Engine - Priority 3 TOP PRIORITY, default 8 KB stack)**: Dedicated to high-frequency SPI RFID polling, 16x2 I2C LCD animations, buzzer tones, dual-LED feedback, debounced book-presence limit switches, the local LAN Web Dashboard server, and serial CLI commands. Scanning evaluates with **instant 0ms zero network latency**. Elevated to **Priority 3** so hardware feedback is never interrupted or delayed by background networking.
-  - **Core 0 (Background Cloud Worker - Priority 1 LOW PRIORITY, `12288`-byte stack)**: Runs `FirestoreSyncTask` managing Wi-Fi connectivity, NTP time synchronization, Firebase email/password authentication, periodic 60-second roster/book diff checks, and non-blocking transaction dispatching. Operates strictly as a **low-priority background worker** with extended 30-second server response timeouts and automatic SSL socket clearing (`fbdo.clear()`) to withstand mobile hotspot latency.
+  - **Core 0 (Background Cloud Worker - Priority 1 LOW PRIORITY, `12288`-byte stack)**: Runs `FirestoreSyncTask` managing Wi-Fi connectivity, NTP time synchronization, Firebase email/password authentication, periodic 20-second roster/book diff checks, and non-blocking transaction dispatching. Operates strictly as a **low-priority background worker** with extended 30-second server response timeouts and automatic SSL socket clearing (`fbdo.clear()`) to withstand mobile hotspot latency.
 - **Strict Separation of Concerns (Zero Cloud Spam on LCD)**:
   - The 16x2 LCD is reserved for physical patron guidance, Wi-Fi captive portal credential handshakes (`Credentials Recd`, `WiFi Connected!`, `WiFi Conn Failed`), and explicit visual/audio CLI hardware tests (`testled`, `testgreen`, `testred`, `teststrip`, `testbuzzer`). Routine Wi-Fi telemetry, NTP handshakes, and cloud sync payloads stay isolated on the USB Serial Monitor (`115200` baud) and LAN dashboard.
 - **Offline-First Roster & Book Catalog Caching (Hot NVS Reload)**:
   - The student roster and library book catalog are synchronized strictly from Google Cloud Firestore (`student_names` and `book_names` collections, with full `nextPageToken` pagination) and cached in ESP32 Non-Volatile Storage (NVS / Preferences under `"students"` and `"books"` namespaces), protected by a FreeRTOS `nvsMutex` across Core 0 and Core 1. There is no hardcoded book catalog fallback.
   - Validates card and book active status locally. Suspended cards or unavailable books (`active: false`) are immediately handled on-device.
-  - Automatically compares local ROM against Firestore every 60 seconds when idle (and immediately after completed guidance rounds) and hot-reloads diffs into NVS without rebooting the ESP32.
+  - Automatically compares local ROM against Firestore every 20 seconds when idle (printing `[ROM-SYNC]` countdown marks at `18, 15, 13, 8, 5, 4, 3, 2, 1` seconds remaining, plus immediately after completed rounds) and hot-reloads diffs into NVS without rebooting the ESP32.
 - **WS2812B Shelf Zone LED Guidance & Physical Limit Switches**:
   - Drives a 60-LED WS2812B strip on `GPIO 13` divided into a 2×2 shelf/rack zone layout configured in [`include/shelf_mapping.h`](include/shelf_mapping.h): **Shelf 1 (Left)** Rack 1 (`0–14`), Shelf 1 Rack 2 (`15–29`), **Shelf 2 (Right)** Rack 1 (`30–44`), and Shelf 2 Rack 2 (`45–59`), where Rack 1 is always the bottom rack and Rack 2 is above it. Strip brightness is capped at `60/255` (`LED_STRIP_BRIGHTNESS`).
   - Reads 4 `INPUT_PULLUP` micro limit switches (`GPIO 32`, `33`, `14`, `16`) with `50 ms` debouncing (`LIMIT_SW_DEBOUNCE_MS`) to track real-time physical book slot occupancy (`LOW` = PRESENT, `HIGH` = EMPTY), mapped to cataloged books via [`include/shelf_mapping.h`](include/shelf_mapping.h).
@@ -92,7 +92,7 @@ stateDiagram-v2
         WiFiConnect --> NTPSync: Sync Clock (IST GMT+5:30)
         NTPSync --> FirebaseAuth: Email/Password Token
         FirebaseAuth --> InitialRosterSync: Fetch Firestore 'student_names' -> Cache to ROM
-        InitialRosterSync --> BackgroundLoop: 60s Diff Check & Offline Log Flush
+        InitialRosterSync --> BackgroundLoop: 20s Diff Check & Offline Log Flush
     }
 
     state "State 0: WAITING_FOR_STUDENT (Core 1)" as WaitingForStudent {
@@ -234,7 +234,7 @@ Typing `all` into the Serial Monitor invokes an operating-system-level Task Mana
 2. **Section 2: Dual-Core Task Workload Assignments**:
    - **Core 0 (Cloud, Network & Storage Engine)**:
      - Dedicated FreeRTOS background task: `FirestoreSyncTask` (Priority 1, `12288`-byte stack).
-     - Services: 60s diff checks (`student_names`, `book_names`), asynchronous Firestore loggers (`library_logs` and `commands-log`), 15s offline ROM log flusher, Wi-Fi auto-reconnect & captive portal supervisor, NTP system clock synchronizer, TCP/IP stack (`wifi`, `tiT`, `sys_evt`).
+     - Services: 20s diff checks (`student_names`, `book_names`) with Serial `[ROM-SYNC]` countdown (`18, 15, 13, 8, 5, 4, 3, 2, 1`s), asynchronous Firestore loggers (`library_logs` and `commands-log`), 15s offline ROM log flusher, Wi-Fi auto-reconnect & captive portal supervisor, NTP system clock synchronizer, TCP/IP stack (`wifi`, `tiT`, `sys_evt`).
    - **Core 1 (Real-Time Sensor, Dashboard & Interactive UI Engine)**:
      - Dedicated Arduino task: `loopTask` (Priority 3, default 8 KB stack).
      - Services: RC522 SPI 0ms RFID card polling loop, debounced 4-switch `INPUT_PULLUP` book presence monitoring, LiquidCrystal I2C 16x2 real-time guidance animations, active buzzer, dual-LED & WS2812B strip feedback, LAN Web Dashboard HTTP/mDNS server (`DASHBOARD_PORT = 8080`), 18s inactivity watchdog timer, 30s clock broadcaster, interactive Serial CLI.
@@ -402,7 +402,7 @@ Each micro limit switch monitors physical book presence for a slot (`COM -> GND`
 | **Emergency Alarm** | `Unrecognized ID`<br>`Access Denied!` / `Unknown Book Tag` | Rapid 10-pulse siren (100ms ON / 100ms OFF) | Red LED rapid strobe | 2.0s alarm + 1.2s read time + Log `anonymous` |
 | **Inactivity Timeout** | `Session Expired`<br>`Please Try Again` | 2 warning pulses (180ms ON / 120ms OFF) | Red LED flashes synchronously | Triggered after 18s inactivity + Log `anonymous` |
 | **Step 2 Retry (Renew)** | `Hi <Name>`<br>`Tap Book Tag...` | Feedback matching scan result | Corresponding LED | Renews 18s countdown (`+18s`) |
-| **Cloud Diff Sync** | Uninterrupted (Zero LCD disruption) | Silent | Unchanged | Hot-reloaded in NVS every 60s / post-round (no reboot) |
+| **Cloud Diff Sync** | Uninterrupted (Zero LCD disruption) | Silent | Unchanged | Hot-reloaded in NVS every 20s / post-round (no reboot) |
 | **LCD Idle Sleep** | Backlight OFF | Silent | Unchanged | After 5 min idle in `WAITING_FOR_STUDENT`; wakes on tap |
 
 ---
@@ -562,7 +562,8 @@ ShelfSense outputs categorized, human-readable serial logs for complete runtime 
 | `[TASK-MANAGER]`| ESP32 Task Manager live task, memory & ROM metrics | `[TASK-MANAGER] ESP32 Task Manager report displayed: Core 0 & Core 1` |
 | `[COMMANDS-LOG]`| Command audit sync to Firestore `commands-log` | `[COMMANDS-LOG] Document sync SUCCESS! Doc ID: '2026-11-09_213500'` |
 | `[FIREBASE]` | Background authentication, token status, queue events | `[FIREBASE] Client library initialized for: esp32@shelfsense.local` |
-| `[AUTH-SYNC]` | Periodic 60s diff checks and student roster synchronization | `[AUTH-SYNC] Periodic 60s check: ROM cache and Firestore match perfectly.` |
+| `[AUTH-SYNC]` | Periodic 20s diff checks and student roster synchronization | `[AUTH-SYNC] Periodic 20s check: ROM cache and Firestore match perfectly.` |
+| `[ROM-SYNC]` | Serial countdown before the 20s Student & Book ROM sync | `[ROM-SYNC] Updating Student & Book ROM in 18s...` (`18,15,13,8,5,4,3,2,1`) |
 | `[BOOK-SYNC]` | Book catalog synchronization and switch mapping pass | `[BOOK-SYNC] 10 books synced and mapped to physical limit switches.` |
 | `[LIMIT-SW]` | Live physical limit switch state changes (`PRESENT`/`EMPTY`) | `[LIMIT-SW] SW#1 (S1 R1 Slot1) -> EMPTY` |
 | `[TEST-SWITCH]` | Output from `testswitches` / `testswitch` CLI diagnostic | `[TEST-SWITCH] SW#1 GPIO32: PRESENT \| S1 R1 Slot1 -> book1` |
@@ -607,7 +608,7 @@ ShelfSense outputs categorized, human-readable serial logs for complete runtime 
 ### 4. Card Scan Reads "Card Suspended Contact Admin"
 - **Symptoms**: Card is recognized, but access is denied.
 - **Resolution**:
-  - The student's document in the Firestore `student_names` collection has `active: false`. Set `active: true` in Firestore; ShelfSense will update within 60 seconds (or immediately on `upts`).
+  - The student's document in the Firestore `student_names` collection has `active: false`. Set `active: true` in Firestore; ShelfSense will update within 20 seconds (or immediately on `upts`).
 
 ### 5. Limit Switch Always Reads `EMPTY` or `PRESENT`
 - **Symptoms**: `testswitches` or the LAN dashboard does not flip between `PRESENT` and `EMPTY` when pressing a micro switch lever.

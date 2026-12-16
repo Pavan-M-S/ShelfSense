@@ -992,8 +992,11 @@ void firestoreSyncTask(void* pvParameters) {
   bool initialSyncDone = false;
   unsigned long lastRosterCheckTime = 0;
   unsigned long lastOfflineFlushTime = 0;
-  const unsigned long ROSTER_CHECK_INTERVAL_MS = 60000;   // Relaxed to 60s periodic sync to prevent hotspot bandwidth saturation
+  const unsigned long ROSTER_CHECK_INTERVAL_MS = 20000;   // Auto-sync students & books from Firestore to ROM every 20s
   const unsigned long OFFLINE_FLUSH_INTERVAL_MS = 15000;  // Flush offline ROM logs every 15 seconds
+  static const unsigned long syncCountdownMarks[] = { 18, 15, 13, 8, 5, 4, 3, 2, 1 };
+  const size_t NUM_SYNC_COUNTDOWN_MARKS = sizeof(syncCountdownMarks) / sizeof(syncCountdownMarks[0]);
+  size_t nextSyncMarkIdx = 0;
 
   // Infinite processing loop on Core 0
   for (;;) {
@@ -1018,6 +1021,7 @@ void firestoreSyncTask(void* pvParameters) {
         initialSyncDone = sOk && bOk;
         if (initialSyncDone) {
           lastRosterCheckTime = millis();
+          nextSyncMarkIdx = 0;
           Serial.println(F("[AUTH-SYNC] Boot-Time Synchronization completed successfully."));
         } else {
           static int syncAttempts = 0;
@@ -1026,6 +1030,7 @@ void firestoreSyncTask(void* pvParameters) {
             Serial.println(F("[AUTH-SYNC] Max initial sync attempts reached. Retaining existing local NVS cache."));
             initialSyncDone = true; // Fallback to local NVS cache so normal operation is not blocked
             lastRosterCheckTime = millis();
+            nextSyncMarkIdx = 0;
           } else {
             vTaskDelay(pdMS_TO_TICKS(2000));
           }
@@ -1047,6 +1052,7 @@ void firestoreSyncTask(void* pvParameters) {
         triggerSyncBooks = false;
         systemRestMode = false;
         lastRosterCheckTime = millis();
+        nextSyncMarkIdx = 0;
         Serial.println(F("---------------------------------------------------"));
         if (syncBoth) {
           Serial.println(F("[MANUAL-SYNC] On-demand sync ('upt'): students & books initiated..."));
@@ -1084,6 +1090,7 @@ void firestoreSyncTask(void* pvParameters) {
         triggerCleanSyncBooks = false;
         systemRestMode = false;
         lastRosterCheckTime = millis();
+        nextSyncMarkIdx = 0;
         Serial.println(F("---------------------------------------------------"));
         if (cleanBoth) {
           Serial.println(F("[CLRUPT]    Downloading fresh student roster & book catalog from Firestore..."));
@@ -1120,6 +1127,7 @@ void firestoreSyncTask(void* pvParameters) {
         if (uxQueueMessagesWaiting(firestoreQueue) == 0) {
           triggerPostRoundSync = false;
           lastRosterCheckTime = millis();
+          nextSyncMarkIdx = 0;
           Serial.println(F("---------------------------------------------------"));
           Serial.println(F("[AUTH-SYNC] Completed one full book round! Running background cloud sync..."));
           vTaskDelay(pdMS_TO_TICKS(500));
@@ -1136,23 +1144,42 @@ void firestoreSyncTask(void* pvParameters) {
         }
       }
 
-      // Periodic 60-second Roster and Book check and diff sync (skipped during active patron interaction or queue load)
+      // Periodic 20-second Roster and Book check and diff sync (skipped during active patron interaction or queue load)
       if (!systemRestMode && initialSyncDone && currentState == WAITING_FOR_STUDENT &&
-          uxQueueMessagesWaiting(firestoreQueue) == 0 && uxQueueMessagesWaiting(commandLogQueue) == 0 &&
-          (millis() - lastRosterCheckTime >= ROSTER_CHECK_INTERVAL_MS)) {
-        lastRosterCheckTime = millis();
-        Serial.println(F("[AUTH-SYNC] 60s idle interval elapsed. Checking Firestore 'student_names' vs ROM..."));
-        bool studentDiff = false;
-        compareAndSyncRoster(false /* periodic */, studentDiff);
-        vTaskDelay(pdMS_TO_TICKS(500));
+          uxQueueMessagesWaiting(firestoreQueue) == 0 && uxQueueMessagesWaiting(commandLogQueue) == 0) {
+        unsigned long elapsedSinceSyncMs = millis() - lastRosterCheckTime;
+        if (elapsedSinceSyncMs < ROSTER_CHECK_INTERVAL_MS) {
+          unsigned long remSec = (ROSTER_CHECK_INTERVAL_MS - elapsedSinceSyncMs + 999UL) / 1000UL;
+          if (nextSyncMarkIdx < NUM_SYNC_COUNTDOWN_MARKS && remSec <= syncCountdownMarks[nextSyncMarkIdx]) {
+            unsigned long markSec = syncCountdownMarks[nextSyncMarkIdx];
+            nextSyncMarkIdx++;
+            // Advance past any skipped marks if a blocking upload took >1s
+            while (nextSyncMarkIdx < NUM_SYNC_COUNTDOWN_MARKS && remSec <= syncCountdownMarks[nextSyncMarkIdx]) {
+              markSec = syncCountdownMarks[nextSyncMarkIdx];
+              nextSyncMarkIdx++;
+            }
+            Serial.print(F("[ROM-SYNC] Updating Student & Book ROM in "));
+            Serial.print(markSec);
+            Serial.println(F("s..."));
+          }
+        } else {
+          lastRosterCheckTime = millis();
+          nextSyncMarkIdx = 0;
+          Serial.println(F("[AUTH-SYNC] 20s idle interval elapsed. Checking Firestore 'student_names' vs ROM..."));
+          bool studentDiff = false;
+          compareAndSyncRoster(false /* periodic */, studentDiff);
+          vTaskDelay(pdMS_TO_TICKS(500));
 
-        Serial.println(F("[BOOK-SYNC] 60s idle interval elapsed. Checking Firestore 'book_names' vs ROM..."));
-        bool bookDiff = false;
-        compareAndSyncBooks(false /* periodic */, bookDiff);
-        vTaskDelay(pdMS_TO_TICKS(500));
+          Serial.println(F("[BOOK-SYNC] 20s idle interval elapsed. Checking Firestore 'book_names' vs ROM..."));
+          bool bookDiff = false;
+          compareAndSyncBooks(false /* periodic */, bookDiff);
+          vTaskDelay(pdMS_TO_TICKS(500));
 
-        if (studentDiff || bookDiff) {
-          cloudDataUpdated = true;
+          if (studentDiff || bookDiff) {
+            cloudDataUpdated = true;
+          }
+          lastRosterCheckTime = millis();
+          nextSyncMarkIdx = 0;
         }
       }
     }
@@ -4949,7 +4976,7 @@ void dumpTaskManagerAll() {
   Serial.println(F("[2] DUAL-CORE TASK WORKLOAD ASSIGNMENTS:"));
   Serial.println(F("    ► CORE 0 [Cloud, Network & Storage Engine]:"));
   Serial.println(F("        - Dedicated Task    : 'firestoreTask' (Pinned to Core 0, Priority 1 - LOW BACKGROUND PRIORITY)"));
-  Serial.println(F("        - Cloud Sync        : Periodic 60s diff sync for 'student_names' and 'book_names' (idle only)"));
+  Serial.println(F("        - Cloud Sync        : Periodic 20s diff sync for 'student_names' and 'book_names' (idle only)"));
   Serial.println(F("        - Logging Services  : Asynchronous Firestore logger ('library_logs' & 'commands-log')"));
   Serial.println(F("        - Offline Buffer    : Automatic ROM offline log drainer and flusher (every 15s)"));
   Serial.println(F("        - Network Services  : Wi-Fi reconnect supervisor, NTP clock sync, Firebase Auth"));
