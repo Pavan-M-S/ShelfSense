@@ -78,6 +78,12 @@
  *  ----------+--------------+--------------------------------------------------------------
  *   System   | all          | ESP32 Task Manager: Displays live FreeRTOS tasks on Core 0 & 1,
  *            |              | RAM heap/stack metrics, ROM NVS namespaces, and system state.
+ *            | pending      | Pending Tasks Summary: Shows active timers, queued sync flags,
+ *            |              | RAM/offline queues, portal state & FreeRTOS task states (no LCD).
+ *            | pendinglogs  | Pending Logs Queue: Lists all offline ROM logs ('off_logs')
+ *            |              | & RAM retry buffers waiting for Firestore upload (no LCD).
+ *            | flushpending | Flush Pending Now: Immediately drains offline ROM logs, command
+ *            |              | retry buffer, and pending cloud syncs on Core 0 (no LCD).
  *  ----------+--------------+--------------------------------------------------------------
  *   Combined | rom          | Inspect Persistent ROM: Dumps both students and books, offline logs,
  *   (Both)   |              | free heap RAM, and Wi-Fi link status.
@@ -109,13 +115,14 @@
  *    to a dedicated Firestore collection 'commands-log' with timestamp document IDs.
  *  - 30-SECOND SYSTEM CLOCK BROADCAST: Every 30 seconds, full calendar and time details
  *    (Year, Month, Date, Day of Week, Time 24h/12h, Timezone, Uptime) are printed to Serial.
- *  - SILENT BACKGROUND CLOUD SYNC: All Google Cloud Firestore synchronizations occur
- *    completely in the background via a dedicated FreeRTOS worker task on Core 0.
- *  - ZERO CLOUD/WIFI ON LCD: The LCD is strictly dedicated to physical user guidance.
- *    No Wi-Fi, cloud, or sync status is ever printed to the LCD screen.
- *  - SERIAL DIAGNOSTICS: Every network state change, NTP synchronization, RFID read,
- *    state transition, and Firestore document upload is logged with clear tags:
- *    [BOOT], [WIFI], [TIME], [RFID], [AUTH], [LOOKUP], [STATE], [FEEDBACK], [LCD], [FIREBASE], [COMMANDS-LOG].
+ *  - SILENT BACKGROUND CLOUD SYNC: Every 20s when idle (with Serial countdown at
+ *    18, 15, 13, 8, 5, 4, 3, 2, 1s), Firestore 'student_names' & 'book_names' diff-sync on
+ *    Core 0. Return events log into 'library_logs/records/{anonymous,successful,unsuccessful}'.
+ *  - LCD SEPARATION: Hardware LED/buzzer/strip tests show on LCD; all system/pending/flush
+ *    CLI commands and cloud diagnostics stay strictly on Serial & Firestore.
+ *  - SERIAL DIAGNOSTICS: Every network change, NTP sync, RFID read, switch change,
+ *    return verification, and Firestore upload logs clear tags:
+ *    [BOOT], [WIFI], [TIME], [RFID], [AUTH], [LIMIT-SW], [RETURN], [ROM-SYNC], [PENDING-TASKS], [FIREBASE], [COMMANDS-LOG].
  *  - ACCURATE TIMESTAMPING: Local time synchronized via NTP (pool.ntp.org) with IST offset
  *    (GMT+5:30 / 19800 seconds). Injected as "YYYY-MM-DD HH:MM:SS" in every Firestore document.
  * =========================================================================================
