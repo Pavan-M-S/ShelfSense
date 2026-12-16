@@ -569,7 +569,12 @@ ShelfSense outputs categorized, human-readable serial logs for complete runtime 
 | `[AUTH-SYNC]` | Periodic 20s diff checks and student roster synchronization | `[AUTH-SYNC] Periodic 20s check: ROM cache and Firestore match perfectly.` |
 | `[ROM-SYNC]` | Serial countdown before the 20s Student & Book ROM sync | `[ROM-SYNC] Updating Student & Book ROM in 18s...` (`18,15,13,8,5,4,3,2,1`) |
 | `[BOOK-SYNC]` | Book catalog synchronization and switch mapping pass | `[BOOK-SYNC] 10 books synced and mapped to physical limit switches.` |
+| `[PENDING-TASKS]` | Pending background tasks, timers & queues report (`pending`) | `[PENDING-TASKS] Next student & book check in 14s` |
+| `[PENDING-LOGS]` | Pending offline & RAM logs queue breakdown (`pendinglogs`) | `[PENDING-LOGS] Persistent Offline Logs in ROM ('off_logs'): 1` |
+| `[FLUSH]` | Immediate pending queues/sync drain (`flushpending`) | `[FLUSH] Immediate pending flush requested!` |
+| `[LOG-SYNC]` | Manual Firebase log upload trigger (`logsync`) | `[LOG-SYNC] READY (Uploading all logs to Firebase now)` |
 | `[LIMIT-SW]` | Live physical limit switch state changes (`PRESENT`/`EMPTY`) | `[LIMIT-SW] SW#1 (S1 R1 Slot1) -> EMPTY` |
+| `[RETURN]` | Verified physical book placement on mapped limit switch | `[RETURN] BOOK RETURNED SUCCESSFULLY! Verified on SW#1` |
 | `[TEST-SWITCH]` | Output from `testswitches` / `testswitch` CLI diagnostic | `[TEST-SWITCH] SW#1 GPIO32: PRESENT \| S1 R1 Slot1 -> book1` |
 | `[DASHBOARD]` | Local LAN HTTP/mDNS dashboard startup (`:8080`) | `[DASHBOARD] Live LAN Dashboard at http://192.168.1.50:8080` |
 | `[PORTAL]` | SoftAP captive portal launch, credentials & STA result | `[PORTAL] SoftAP 'ShelfSense-Setup' active @ 192.168.4.1` |
@@ -619,6 +624,12 @@ ShelfSense outputs categorized, human-readable serial logs for complete runtime 
 - **Resolution**:
   - Verify wiring matches `INPUT_PULLUP` logic (`COM` to `GND`, `NO` to `GPIO 32/33/14/16`). Do not wire `NC` or pull the pin to `5V`.
   - Confirm book UIDs or `(shelf, rack)` values match [`include/shelf_mapping.h`](include/shelf_mapping.h) and check `LIMIT_SW_DEBOUNCE_MS` (`50 ms`).
+
+- **Testing Checklist (Serial Monitor @ 115200)**:
+  1. Watch for `[ROM-SYNC]` countdown milestones (`18, 15, 13, 8, 5, 4, 3, 2, 1`s) during idle `20s` Firestore sync cycles.
+  2. Test wrong-tag prompts on the 16x2 I2C LCD (`"Tap Student Tag / First! (NotBook)"` and `"Please Tap Book / Tag (Not Stu ID)"`) and verify `library_logs/records/anonymous`.
+  3. Test verified return placement (`"Book Returned! / Successful!"` → `library_logs/records/successful`) vs 20s timeout (`"Warning: Book / Not Returned!"` → `library_logs/records/unsuccessful`).
+  4. Exercise `pending`, `pendinglogs`, `flushpending`, and `logsync` (`[NO LCD]`, synced to `commands-log`).
 
 ---
 
