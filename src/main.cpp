@@ -194,8 +194,9 @@ inline esp_err_t esp_task_wdt_init(uint32_t timeout_sec, bool panic) {
 #define LCD_COLUMNS           16      // 16 characters wide
 #define LCD_ROWS              2       // 2 lines high
 
-// Session Timeout Configuration
-#define SESSION_TIMEOUT_MS    18000   // 18-second non-blocking inactivity window for book scanning
+// Session & Return Placement Timeout Configuration
+#define SESSION_TIMEOUT_MS         18000   // 18-second non-blocking inactivity window for book scanning
+#define BOOK_PLACEMENT_TIMEOUT_MS  20000   // 20-second waiting window to physically keep book on shelf/rack switch
 
 // Baud Rate for USB Serial Debugging
 #define SERIAL_BAUD         115200
@@ -205,6 +206,10 @@ const uint16_t DASHBOARD_PORT = 8080;
 
 // Google Cloud Firestore Collection Names (credentials defined in include/secrets.h)
 #define FIRESTORE_COLLECTION          "library_logs"
+#define FIRESTORE_LOGS_PARENT_DOC     "library_logs/records"
+#define FIRESTORE_COL_ANONYMOUS       "library_logs/records/anonymous"
+#define FIRESTORE_COL_SUCCESSFUL      "library_logs/records/successful"
+#define FIRESTORE_COL_UNSUCCESSFUL    "library_logs/records/unsuccessful"
 #define FIRESTORE_COMMANDS_COLLECTION "commands-log"
 #define FIRESTORE_STUDENTS            "student_names"
 #define FIRESTORE_STUDENTS_COLLECTION FIRESTORE_STUDENTS
@@ -346,17 +351,18 @@ portMUX_TYPE limitSwMux = portMUX_INITIALIZER_UNLOCKED;
 
 // Structure modeling a Firestore log event for background asynchronous queueing
 struct FirestoreLogEvent {
-  char docId[32];       // Formatted Document ID without spaces or colons: "YYYY-MM-DD_HHMMSS"
-  char eventType[20];   // BOOK_PROCESSED, SESSION_TIMEOUT, SECURITY_ALERT, STUDENT_LOGIN
-  char studentName[128]; // Authenticated student name (supports full names up to 127 chars)
-  char studentUID[32];  // Authenticated student UID
-  char loginTime[25];   // Login timestamp "YYYY-MM-DD HH:MM:SS"
-  char bookTitle[128];  // Scanned book title (supports long titles up to 127 chars)
-  char bookUID[32];     // Scanned book UID (or empty)
-  uint8_t shelf;        // Physical shelf location
-  uint8_t rack;         // Physical rack location
-  char timestamp[25];   // Processed timestamp "YYYY-MM-DD HH:MM:SS"
-  char statusNote[160]; // Diagnostic status note
+  char docId[32];          // Formatted Document ID without spaces or colons: "YYYY-MM-DD_HHMMSS"
+  char collectionPath[44]; // Target Firestore subcollection (anonymous / successful / unsuccessful)
+  char eventType[24];      // BOOK_RETURNED, BOOK_NOT_RETURNED, BOOK_PROCESSED, WRONG_TAG_ORDER, SECURITY_ALERT, SESSION_TIMEOUT
+  char studentName[128];   // Authenticated student name (supports full names up to 127 chars)
+  char studentUID[32];     // Authenticated student UID
+  char loginTime[25];      // Login timestamp "YYYY-MM-DD HH:MM:SS"
+  char bookTitle[128];     // Scanned book title (supports long titles up to 127 chars)
+  char bookUID[32];        // Scanned book UID (or empty)
+  uint8_t shelf;           // Physical shelf location
+  uint8_t rack;            // Physical rack location
+  char timestamp[25];      // Processed timestamp "YYYY-MM-DD HH:MM:SS"
+  char statusNote[160];    // Diagnostic status note
 };
 
 // Structure modeling a Command Log event for background Firestore synchronization
@@ -535,6 +541,46 @@ void getCurrentTimestamps(char* humanReadable, size_t maxHumanLen, char* docId, 
 // SECTION 6: BACKGROUND FIRESTORE SYNCHRONIZATION (FREERTOS WORKER TASK)
 // =========================================================================================
 
+// Resolves target Firestore subcollection path inside library_logs/records
+const char* resolveLogCollection(const char* explicitCol, const char* eventType) {
+  if (explicitCol != nullptr && explicitCol[0] != '\0') {
+    return explicitCol;
+  }
+  if (eventType != nullptr) {
+    if (strcmp(eventType, "BOOK_RETURNED") == 0 || strcmp(eventType, "BOOK_PROCESSED") == 0) {
+      return FIRESTORE_COL_SUCCESSFUL;
+    }
+    if (strcmp(eventType, "BOOK_NOT_RETURNED") == 0) {
+      return FIRESTORE_COL_UNSUCCESSFUL;
+    }
+  }
+  return FIRESTORE_COL_ANONYMOUS;
+}
+
+// Ensures parent document 'library_logs/records' exists cleanly in Firestore Console (Core 0 only)
+void ensureLibraryLogsParentDoc() {
+  static bool parentDocReady = false;
+  if (parentDocReady || WiFi.status() != WL_CONNECTED || !Firebase.ready()) {
+    return;
+  }
+  char nowBuf[25];
+  getCurrentTimestamp(nowBuf, sizeof(nowBuf));
+
+  FirebaseJson parentJson;
+  parentJson.set("fields/system/stringValue", "ShelfSense");
+  parentJson.set("fields/collections/stringValue", "anonymous, successful, unsuccessful");
+  parentJson.set("fields/updatedAt/stringValue", nowBuf);
+
+  if (Firebase.Firestore.patchDocument(&fbdo, FIREBASE_PROJECT_ID, "", FIRESTORE_LOGS_PARENT_DOC, parentJson.raw(), "")) {
+    if (fbdo.httpCode() == 200) {
+      parentDocReady = true;
+      Serial.println(F("[FIREBASE] Parent container doc 'library_logs/records' verified for 3 log subcollections."));
+    }
+  } else {
+    fbdo.clear();
+  }
+}
+
 // Dispatches a Firestore log event to the FreeRTOS background queue (Zero-blocking execution)
 void queueFirestoreLog(const char* eventType,
                        const char* studentName,
@@ -544,7 +590,8 @@ void queueFirestoreLog(const char* eventType,
                        const char* bookUID,
                        uint8_t shelf,
                        uint8_t rack,
-                       const char* statusNote) {
+                       const char* statusNote,
+                       const char* targetCollection = nullptr) {
   if (firestoreQueue == NULL) {
     Serial.println(F("[FIREBASE] ERROR: Firestore background queue not initialized!"));
     return;
@@ -570,6 +617,8 @@ void queueFirestoreLog(const char* eventType,
     fsDupSeq = 0;
   }
 
+  const char* resolvedCol = resolveLogCollection(targetCollection, eventType);
+  strncpy(logEvent.collectionPath, resolvedCol, sizeof(logEvent.collectionPath) - 1);
   strncpy(logEvent.eventType,   eventType   ? eventType   : "", sizeof(logEvent.eventType)   - 1);
   strncpy(logEvent.studentName, studentName ? studentName : "", sizeof(logEvent.studentName) - 1);
   strncpy(logEvent.studentUID,  studentUID  ? studentUID  : "", sizeof(logEvent.studentUID)  - 1);
@@ -582,9 +631,11 @@ void queueFirestoreLog(const char* eventType,
 
   Serial.print(F("[FIREBASE] Dispatching '"));
   Serial.print(logEvent.eventType);
-  Serial.print(F("' event (Doc ID: '"));
+  Serial.print(F("' -> "));
+  Serial.print(logEvent.collectionPath);
+  Serial.print(F(" (Doc ID: '"));
   Serial.print(logEvent.docId);
-  Serial.println(F("') to background sync queue..."));
+  Serial.println(F("')"));
 
   // Send to queue non-blockingly (timeout = 0 ticks)
   if (xQueueSend(firestoreQueue, &logEvent, 0) != pdTRUE) {
@@ -684,11 +735,12 @@ void startProvisioningPortal();
 void stopProvisioningPortal();
 void initWiFiConnection();
 void handleWiFiProvisioning();
-void resetSystem();
+void resetSystem(bool showSplash = true);
 uint32_t stripColor(uint8_t r, uint8_t g, uint8_t b);
 void clearLedStrip();
 int findShelfZoneIndex(uint8_t shelf, uint8_t rack);
 void highlightShelfZone(int zoneIndex, uint32_t color, bool clearOthers = true);
+void lcdWriteScreen16x2(const char* line1, const char* line2);
 void displayBookLocationGuidance(const char* title, uint8_t shelf, uint8_t rack);
 void restoreLcdAfterTest();
 void printAllCommandsHelp();
@@ -800,11 +852,16 @@ void flushOfflineLogsFromROM() {
     content.set("fields/timestamp/stringValue", offEvent.timestamp);
     content.set("fields/statusNote/stringValue", offEvent.statusNote);
 
-    Serial.print(F("[OFFLINE-ROM] Uploading pending log (Doc ID: '"));
+    const char* offTargetCol = resolveLogCollection(offEvent.collectionPath, offEvent.eventType);
+    ensureLibraryLogsParentDoc();
+
+    Serial.print(F("[OFFLINE-ROM] Uploading pending log to '"));
+    Serial.print(offTargetCol);
+    Serial.print(F("' (Doc ID: '"));
     Serial.print(offEvent.docId);
     Serial.println(F("')..."));
 
-    bool success = Firebase.Firestore.createDocument(&fbdo, FIREBASE_PROJECT_ID, "", FIRESTORE_COLLECTION, offEvent.docId, content.raw(), "");
+    bool success = Firebase.Firestore.createDocument(&fbdo, FIREBASE_PROJECT_ID, "", offTargetCol, offEvent.docId, content.raw(), "");
     int httpCode = fbdo.httpCode();
     String errorReason = (!success || httpCode != 200) ? fbdo.errorReason() : "";
 
@@ -1121,15 +1178,18 @@ void firestoreSyncTask(void* pvParameters) {
         content.set("fields/timestamp/stringValue", event.timestamp);
         content.set("fields/statusNote/stringValue", event.statusNote);
 
+        const char* onlineTargetCol = resolveLogCollection(event.collectionPath, event.eventType);
+        ensureLibraryLogsParentDoc();
+
         Serial.print(F("[FIREBASE] Target Collection: '"));
-        Serial.print(FIRESTORE_COLLECTION);
+        Serial.print(onlineTargetCol);
         Serial.print(F("' | Custom Doc ID (Time formatted): '"));
         Serial.print(event.docId);
         Serial.println(F("'"));
         Serial.print(F("[FIREBASE] Document JSON Payload: "));
         Serial.println(content.raw());
 
-        if (Firebase.Firestore.createDocument(&fbdo, FIREBASE_PROJECT_ID, "", FIRESTORE_COLLECTION, event.docId, content.raw(), "")) {
+        if (Firebase.Firestore.createDocument(&fbdo, FIREBASE_PROJECT_ID, "", onlineTargetCol, event.docId, content.raw(), "")) {
           if (fbdo.httpCode() == 200) {
             sent = true;
             Serial.print(F("[FIREBASE] Document sync SUCCESS! HTTP Code: "));
@@ -1332,32 +1392,42 @@ void wakeLcdBacklight() {
   }
 }
 
+// Writes a single 16-character space-padded row directly (avoids fragile 0x01 lcd.clear busy timing)
+void lcdWriteRowPadded(uint8_t row, const char* text) {
+  char buf[17];
+  const char* src = (text != nullptr) ? text : "";
+  snprintf(buf, sizeof(buf), "%-16.16s", src);
+  lcd.setCursor(0, row);
+  lcd.print(buf);
+}
+
+// Writes both 16x2 rows cleanly and keeps HD44780 display/backlight active on I2C
+void lcdWriteScreen16x2(const char* line1, const char* line2) {
+  if (!cachedLcdI2cOk) return;
+  lcd.display();
+  lcdWriteRowPadded(0, line1);
+  lcdWriteRowPadded(1, line2);
+}
+
 // Displays a message on the LCD and mirrors it to the Serial Monitor
 void showMessage(const char* line1, const char* line2 = "") {
   wakeLcdBacklight();
-  strncpy(lastLcdLine1, line1 ? line1 : "", sizeof(lastLcdLine1) - 1);
+  const char* safe1 = (line1 != nullptr) ? line1 : "";
+  const char* safe2 = (line2 != nullptr) ? line2 : "";
+  strncpy(lastLcdLine1, safe1, sizeof(lastLcdLine1) - 1);
   lastLcdLine1[sizeof(lastLcdLine1) - 1] = '\0';
-  strncpy(lastLcdLine2, (line2 != nullptr) ? line2 : "", sizeof(lastLcdLine2) - 1);
+  strncpy(lastLcdLine2, safe2, sizeof(lastLcdLine2) - 1);
   lastLcdLine2[sizeof(lastLcdLine2) - 1] = '\0';
-  lcd.clear();
-  lcd.setCursor(0, 0);
 
-  char buf[17];
-  strncpy(buf, line1, 16);
-  buf[16] = '\0';
-  lcd.print(buf);
+  lcdWriteScreen16x2(safe1, safe2);
 
   Serial.print(F("[LCD]      Line 1: \""));
-  Serial.print(line1);
+  Serial.print(safe1);
   Serial.print(F("\""));
 
-  if (line2 != nullptr && line2[0] != '\0') {
-    lcd.setCursor(0, 1);
-    strncpy(buf, line2, 16);
-    buf[16] = '\0';
-    lcd.print(buf);
+  if (safe2[0] != '\0') {
     Serial.print(F(" | Line 2: \""));
-    Serial.print(line2);
+    Serial.print(safe2);
     Serial.print(F("\""));
   }
   Serial.println();
@@ -1366,37 +1436,30 @@ void showMessage(const char* line1, const char* line2 = "") {
 // Scrolls line 1 smoothly from right to left so that the ENTIRE text is visible, regardless of length
 void showMessageWithScroll(const char* line1, const char* line2 = "", int defaultSpeedMs = 180, int staticDurationMs = 2500) {
   wakeLcdBacklight();
-  strncpy(lastLcdLine1, line1 ? line1 : "", sizeof(lastLcdLine1) - 1);
+  const char* safe1 = (line1 != nullptr) ? line1 : "";
+  const char* safe2 = (line2 != nullptr) ? line2 : "";
+  strncpy(lastLcdLine1, safe1, sizeof(lastLcdLine1) - 1);
   lastLcdLine1[sizeof(lastLcdLine1) - 1] = '\0';
-  strncpy(lastLcdLine2, (line2 != nullptr) ? line2 : "", sizeof(lastLcdLine2) - 1);
+  strncpy(lastLcdLine2, safe2, sizeof(lastLcdLine2) - 1);
   lastLcdLine2[sizeof(lastLcdLine2) - 1] = '\0';
   Serial.print(F("[LCD]      Line 1: \""));
-  Serial.print(line1);
+  Serial.print(safe1);
   Serial.print(F("\""));
-  if (line2 != nullptr && line2[0] != '\0') {
+  if (safe2[0] != '\0') {
     Serial.print(F(" | Line 2: \""));
-    Serial.print(line2);
+    Serial.print(safe2);
     Serial.print(F("\""));
   }
   Serial.println();
 
-  lcd.clear();
+  lcd.display();
+  lcdWriteRowPadded(1, safe2);
 
-  // Print line 2 (static)
-  if (line2 != nullptr && line2[0] != '\0') {
-    lcd.setCursor(0, 1);
-    char buf[17];
-    strncpy(buf, line2, 16);
-    buf[16] = '\0';
-    lcd.print(buf);
-  }
-
-  size_t len1 = strlen(line1);
+  size_t len1 = strlen(safe1);
 
   // If line 1 fits within 16 chars, simply display statically without scrolling
   if (len1 <= 16) {
-    lcd.setCursor(0, 0);
-    lcd.print(line1);
+    lcdWriteRowPadded(0, safe1);
     delay(staticDurationMs);
     return;
   }
@@ -1413,19 +1476,17 @@ void showMessageWithScroll(const char* line1, const char* line2 = "", int defaul
 
   // 1. Initial view pause so patron can comfortably read the beginning of the line
   char frame[17];
-  strncpy(frame, line1, 16);
+  strncpy(frame, safe1, 16);
   frame[16] = '\0';
-  lcd.setCursor(0, 0);
-  lcd.print(frame);
+  lcdWriteRowPadded(0, frame);
   delay(800);
 
   // 2. Scroll step-by-step from beginning until the very end of the text is reached
   int totalSteps = (int)len1 - 16;
   for (int step = 1; step <= totalSteps; step++) {
-    strncpy(frame, line1 + step, 16);
+    strncpy(frame, safe1 + step, 16);
     frame[16] = '\0';
-    lcd.setCursor(0, 0);
-    lcd.print(frame);
+    lcdWriteRowPadded(0, frame);
     delay(effectiveSpeed);
   }
 
@@ -1498,49 +1559,46 @@ void highlightShelfZone(int zoneIndex, uint32_t color, bool clearOthers) {
   strip.show();
 }
 
-// Displays book title + "Shelf:X  Rack:Y" on the 16x2 LCD (scrolls long titles once)
+// Displays book title + "Shelf:X  Rack:Y" on the 16x2 LCD (scrolls long titles once without lcd.clear glitch)
 void displayBookLocationGuidance(const char* title, uint8_t shelf, uint8_t rack) {
   wakeLcdBacklight();
   char locationLine[24];
   snprintf(locationLine, sizeof(locationLine), "Shelf:%u  Rack:%u", (unsigned int)shelf, (unsigned int)rack);
-  strncpy(lastLcdLine1, title ? title : "", sizeof(lastLcdLine1) - 1);
+  const char* safeTitle = (title != nullptr) ? title : "";
+  strncpy(lastLcdLine1, safeTitle, sizeof(lastLcdLine1) - 1);
   lastLcdLine1[sizeof(lastLcdLine1) - 1] = '\0';
   strncpy(lastLcdLine2, locationLine, sizeof(lastLcdLine2) - 1);
   lastLcdLine2[sizeof(lastLcdLine2) - 1] = '\0';
 
   Serial.print(F("[LCD]      Book Title: \""));
-  Serial.print(title);
+  Serial.print(safeTitle);
   Serial.print(F("\" | Location: \""));
   Serial.print(locationLine);
   Serial.println(F("\""));
 
-  lcd.clear();
-  lcd.setCursor(0, 1);
-  lcd.print(locationLine);
+  lcd.display();
+  lcdWriteRowPadded(1, locationLine);
 
-  size_t titleLen = strlen(title);
+  size_t titleLen = strlen(safeTitle);
   char frame[17];
-  strncpy(frame, title, 16);
+  strncpy(frame, safeTitle, 16);
   frame[16] = '\0';
-  lcd.setCursor(0, 0);
-  lcd.print(frame);
+  lcdWriteRowPadded(0, frame);
 
   if (titleLen > 16) {
     int scrollSpeedMs = (titleLen > 45) ? 140 : ((titleLen > 25) ? 170 : 210);
     int totalSteps = (int)titleLen - 16;
     delay(600);
     for (int step = 1; step <= totalSteps; step++) {
-      strncpy(frame, title + step, 16);
+      strncpy(frame, safeTitle + step, 16);
       frame[16] = '\0';
-      lcd.setCursor(0, 0);
-      lcd.print(frame);
+      lcdWriteRowPadded(0, frame);
       delay(scrollSpeedMs);
     }
     delay(500);
-    strncpy(frame, title, 16);
+    strncpy(frame, safeTitle, 16);
     frame[16] = '\0';
-    lcd.setCursor(0, 0);
-    lcd.print(frame);
+    lcdWriteRowPadded(0, frame);
   }
 }
 
@@ -1549,7 +1607,13 @@ void restoreLcdAfterTest() {
   if (currentState == WAITING_FOR_BOOK) {
     sessionStartTime = millis();
     lastSessionSecondLogged = 0;
-    showMessage("Tap Your Book...");
+    char waitLine1[32];
+    if (activeStudentName[0] != '\0') {
+      snprintf(waitLine1, sizeof(waitLine1), "Hi %.13s", activeStudentName);
+    } else {
+      snprintf(waitLine1, sizeof(waitLine1), "Student Ready   ");
+    }
+    showMessage(waitLine1, "Tap Book Tag... ");
   } else if (WiFi.status() != WL_CONNECTED && (captivePortalRunning || wifiConnectionFailedReported)) {
     showWiFiConnectionErrorLCD();
   } else {
@@ -2083,11 +2147,7 @@ void showWiFiConnectionErrorLCD() {
   lastLcdLine1[sizeof(lastLcdLine1) - 1] = '\0';
   strncpy(lastLcdLine2, "     error      ", sizeof(lastLcdLine2) - 1);
   lastLcdLine2[sizeof(lastLcdLine2) - 1] = '\0';
-  lcd.clear();
-  lcd.setCursor(0, 0);
-  lcd.print("wifi connection ");
-  lcd.setCursor(0, 1);
-  lcd.print("     error      ");
+  lcdWriteScreen16x2("wifi connection ", "     error      ");
   Serial.println(F("[LCD]      Displaying: \"wifi connection error\""));
 }
 
@@ -3506,7 +3566,7 @@ void handleWiFiProvisioning() {
 }
 
 // Resets system back to the default student check-in state (turns off all LEDs & LED strip)
-void resetSystem() {
+void resetSystem(bool showSplash) {
   SystemState previousState = currentState;
   currentState = WAITING_FOR_STUDENT;
   sessionStartTime = 0; // Reset session inactivity timer
@@ -3532,9 +3592,11 @@ void resetSystem() {
   if (WiFi.status() != WL_CONNECTED && (captivePortalRunning || wifiConnectionFailedReported)) {
     showWiFiConnectionErrorLCD();
   } else {
-    // Show "ShelfSense Ready" for 1.8 seconds, then transition to steady "Please Tap Your Student ID Card"
-    showMessage("ShelfSense Ready", " Smart Library  ");
-    delay(1800);
+    if (showSplash) {
+      // Show "ShelfSense Ready" for 1.8 seconds, then transition to steady "Please Tap Your Student ID Card"
+      showMessage("ShelfSense Ready", " Smart Library  ");
+      delay(1800);
+    }
     showMessage("Please Tap Your ", "Student ID Card ");
   }
 }
@@ -3566,6 +3628,7 @@ void showEmergencyAlarm(const char* line1, const char* line2, const char* serial
   Serial.print(F("[ERROR]    EMERGENCY ALARM TRIGGERED: "));
   Serial.println(serialReason);
   showMessage(line1, line2);
+  delay(25); // Allow I2C LCD controller to finish latching before high-current buzzer pulses
 
   Serial.println(F("[FEEDBACK] EMERGENCY ALARM -> 10 rapid pulses (Red LED + Buzzer) across 2 seconds!"));
 
@@ -3580,7 +3643,11 @@ void showEmergencyAlarm(const char* line1, const char* line2, const char* serial
     delay(100);
   }
 
-  delay(1000); // Allow user time to read the message on LCD
+  // Re-assert LCD screen after buzzer pulses so any voltage transient cannot blank the message
+  delay(15);
+  lcdWriteScreen16x2(line1, line2);
+  lcd.backlight();
+  delay(1200); // Allow user time to read the message on LCD
 }
 
 // STANDARD ERROR FEEDBACK: Red LED + Buzzer pulsing simultaneously (2 beeps @ 180 ms)
@@ -3588,6 +3655,7 @@ void showError(const char* line1, const char* line2, const char* serialReason) {
   Serial.print(F("[WARN]     NOTICE: "));
   Serial.println(serialReason);
   showMessage(line1, line2);
+  delay(25); // Allow I2C LCD controller to finish latching before buzzer pulses
 
   Serial.println(F("[FEEDBACK] ERROR -> Red LED + Buzzer pulsing (2 beeps @ 180 ms)"));
 
@@ -3603,7 +3671,16 @@ void showError(const char* line1, const char* line2, const char* serialReason) {
     }
   }
 
-  delay(1500); // Pause so patron can read prompt on LCD
+  // Re-assert LCD message after inductive buzzer load settles, then hold cleanly for 2.5s
+  delay(15);
+  lcdWriteScreen16x2(line1, line2);
+  lcd.backlight();
+  unsigned long waitEnd = millis() + 2500;
+  while (millis() < waitEnd) {
+    updateLimitSwitches();
+    handleDashboardServer();
+    delay(25);
+  }
 }
 
 // =========================================================================================
@@ -5901,32 +5978,23 @@ void handleStudentScan(const char* uid) {
   }
 
   if (authStatus == STUDENT_AUTH_SUSPENDED) {
-    // 2. Student Card Suspended (active: false in ROM)
+    // 2. Student Card Suspended (active: false in ROM) -> anonymous collection audit
     Serial.print(F("[AUTH]     Student Card SUSPENDED (active=false): \""));
     Serial.print(verifiedName);
     Serial.print(F("\" [UID: "));
     Serial.print(uid);
     Serial.println(F("]"));
 
-    // 2 warning beeps on buzzer + Red LED
-    for (int i = 0; i < 2; i++) {
-      digitalWrite(RED_LED_PIN, HIGH);
-      digitalWrite(BUZZER_PIN, HIGH);
-      delay(150);
-      digitalWrite(RED_LED_PIN, LOW);
-      digitalWrite(BUZZER_PIN, LOW);
-      if (i < 1) delay(100);
-    }
+    char suspReason[160];
+    snprintf(suspReason, sizeof(suspReason), "Suspended student card tapped (UID: %s)", uid);
+    queueFirestoreLog("CARD_SUSPENDED", verifiedName, uid, "", "", "", 0, 0, suspReason, FIRESTORE_COL_ANONYMOUS);
 
-    // Display suspended message on LCD
-    showMessage(" Card Suspended ", " Contact Admin  ");
-    delay(2500);
-
-    resetSystem();
+    showError(" Card Suspended ", " Contact Admin  ", "Suspended student card scanned at Step 1");
+    resetSystem(false);
     return;
   }
 
-  // 3. Book tag scanned instead of Student ID Card
+  // 3. Book tag scanned instead of Student ID Card -> anonymous collection audit + clear LCD prompt
   BookRecord scannedBook;
   BookAuthStatus bStatus = BOOK_AUTH_NOT_FOUND;
   if (verifyBookFromROM(uid, scannedBook, bStatus) || bStatus == BOOK_AUTH_SUSPENDED) {
@@ -5934,37 +6002,63 @@ void handleStudentScan(const char* uid) {
     Serial.print(scannedBook.title);
     Serial.println(F("\") scanned at Step 1 instead of Student ID!"));
 
-    // Red LED + error buzz, prompt user
-    showError("Please Tap Your ", "Student ID First", "Book tag scanned before student ID authentication");
+    char wrongReason[160];
+    snprintf(wrongReason, sizeof(wrongReason), "Book tag tapped before Student ID at Step 1 (Book UID: %s)", uid);
+    queueFirestoreLog("WRONG_TAG_ORDER", "ANONYMOUS", "", "", scannedBook.title, uid,
+                      scannedBook.shelf, scannedBook.rack, wrongReason, FIRESTORE_COL_ANONYMOUS);
 
-    // Return to standby
-    resetSystem();
+    // Red LED + error buzz + re-asserted 2-line prompt so LCD clearly shows instruction
+    showError("Tap Student Tag ", "First! (NotBook)", "Book tag scanned before student ID authentication");
+
+    // Snap directly back to standby prompt
+    resetSystem(false);
     return;
   }
 
-  // 4. Unrecognized tag scanned -> Emergency alarm & SECURITY_ALERT
+  // 4. Unrecognized tag scanned -> Emergency alarm & SECURITY_ALERT ('anonymous' collection)
   Serial.print(F("[ERROR]    Unrecognized tag UID: "));
   Serial.println(uid);
   char reason[160];
   snprintf(reason, sizeof(reason), "Unrecognized card scanned at Step 1 (UID: %s)", uid);
 
-  // Silent Background Cloud Sync: Dispatch SECURITY_ALERT document to Firestore
-  queueFirestoreLog("SECURITY_ALERT", "UNKNOWN", uid, "", "", "", 0, 0, reason);
+  // Silent Background Cloud Sync: Dispatch SECURITY_ALERT document to Firestore 'anonymous'
+  queueFirestoreLog("SECURITY_ALERT", "UNKNOWN", uid, "", "", "", 0, 0, reason, FIRESTORE_COL_ANONYMOUS);
 
   // Emergency Alarm: 10 rapid pulses of Red LED + Buzzer across 2 seconds
   showEmergencyAlarm("Unrecognized ID ", " Access Denied! ", reason);
-  resetSystem();
+  resetSystem(false);
 }
 
-// Handles Book Scanning & Shelf Guidance (State 2: WAITING_FOR_BOOK)
+// Resolves physical limit switch index(es) monitoring a returned book by exact UID/slot or (shelf, rack)
+void resolveReturnSwitches(const char* bookUid, uint8_t shelf, uint8_t rack,
+                           int* outIndices, size_t maxOut, size_t& outCount, bool& outExactBookMatch) {
+  outCount = 0;
+  outExactBookMatch = false;
+
+  int exactIdx = findLimitSwitchForBook(bookUid);
+  if (exactIdx >= 0 && maxOut > 0) {
+    outIndices[0] = exactIdx;
+    outCount = 1;
+    outExactBookMatch = true;
+    return;
+  }
+
+  for (size_t i = 0; i < NUM_LIMIT_SWITCHES && outCount < maxOut; i++) {
+    if (limitSwitches[i].shelf == shelf && limitSwitches[i].rack == rack) {
+      outIndices[outCount++] = (int)i;
+    }
+  }
+}
+
+// Handles Book Scanning, Shelf Guidance & Switch-Verified Physical Return (State 2: WAITING_FOR_BOOK)
 void handleBookScan(const char* uid) {
   BookRecord foundBook;
   BookAuthStatus bStatus = BOOK_AUTH_NOT_FOUND;
   verifyBookFromROM(uid, foundBook, bStatus);
 
   if (bStatus == BOOK_AUTH_ACTIVE) {
-    // 1. Registered Active Book Tag identified
-    Serial.print(F("[SUCCESS]  Book identified: \""));
+    // 1. Registered Active Book Tag identified in NVS
+    Serial.print(F("[SUCCESS]  Book identified in NVS: \""));
     Serial.print(foundBook.title);
     Serial.print(F("\" located on Shelf "));
     Serial.print(foundBook.shelf);
@@ -5990,16 +6084,76 @@ void handleBookScan(const char* uid) {
     Serial.print(shelfZones[targetZoneIndex].endLed);
     Serial.println(F(") in GREEN"));
 
-    // Resolve mapped limit switch & live presence state
-    int swIdx = findLimitSwitchForBook(uid);
-    bool swPresent = false;
-    if (swIdx >= 0) {
-      swPresent = (digitalRead(limitSwitches[swIdx].pin) == LIMIT_SW_ACTIVE_STATE);
+    // Resolve switch(es) for this book / (shelf, rack) from NVS + shelf_mapping.h
+    int targetSwIndices[NUM_LIMIT_SWITCHES];
+    size_t targetSwCount = 0;
+    bool exactBookMatch = false;
+    resolveReturnSwitches(uid, foundBook.shelf, foundBook.rack,
+                          targetSwIndices, NUM_LIMIT_SWITCHES, targetSwCount, exactBookMatch);
+
+    if (targetSwCount == 0) {
+      // No physical switch installed yet on this shelf/rack (e.g. Shelf 2): show 8s guidance & log successful
+      Serial.print(F("[LIMIT-SW] No physical switch wired for Shelf "));
+      Serial.print(foundBook.shelf);
+      Serial.print(F(", Rack "));
+      Serial.print(foundBook.rack);
+      Serial.println(F("; holding LED zone guidance for 8 seconds."));
+
+      char note[160];
+      snprintf(note, sizeof(note), "Book scanned for Shelf %u, Rack %u (no switch configured for this rack)",
+               foundBook.shelf, foundBook.rack);
+      queueFirestoreLog("BOOK_PROCESSED",
+                        activeStudentName,
+                        activeStudentUID,
+                        activeLoginTime,
+                        foundBook.title,
+                        uid,
+                        foundBook.shelf,
+                        foundBook.rack,
+                        note,
+                        FIRESTORE_COL_SUCCESSFUL);
+
+      displayBookLocationGuidance(foundBook.title, foundBook.shelf, foundBook.rack);
+      unsigned long guideStart = millis();
+      while (millis() - guideStart < 8000) {
+        updateLimitSwitches();
+        handleDashboardServer();
+        handleWiFiProvisioning();
+        checkSerialCommands();
+        delay(25);
+      }
+
+      clearLedStrip();
+      digitalWrite(GREEN_LED_PIN, LOW);
+      triggerPostRoundSync = true;
+      Serial.println(F("[AUTH-SYNC] Completed one full book round. Scheduled immediate background cloud sync."));
+      resetSystem(true);
+      return;
+    }
+
+    // Snapshot pre-scan states of all switches (before student places book, target switch is OFF/EMPTY)
+    bool initialAllPresent[NUM_LIMIT_SWITCHES] = {false};
+    bool wrongSwitchWarned[NUM_LIMIT_SWITCHES] = {false};
+    bool sawEmptyForTarget[NUM_LIMIT_SWITCHES] = {false};
+    bool isTargetSwitch[NUM_LIMIT_SWITCHES]    = {false};
+
+    for (size_t i = 0; i < NUM_LIMIT_SWITCHES; i++) {
+      bool rawActive = (digitalRead(limitSwitches[i].pin) == LIMIT_SW_ACTIVE_STATE);
+      initialAllPresent[i] = rawActive;
       portENTER_CRITICAL(&limitSwMux);
-      limitSwitches[swIdx].present = swPresent;
-      limitSwitches[swIdx].rawState = swPresent;
+      limitSwitches[i].rawState = rawActive;
+      limitSwitches[i].present = rawActive;
+      limitSwitches[i].lastChangeMs = millis();
       portEXIT_CRITICAL(&limitSwMux);
-      Serial.print(F("[LIMIT-SW] Mapped Switch: SW#"));
+    }
+
+    for (size_t k = 0; k < targetSwCount; k++) {
+      int swIdx = targetSwIndices[k];
+      isTargetSwitch[swIdx] = true;
+      sawEmptyForTarget[k] = !initialAllPresent[swIdx];
+      Serial.print(F("[RETURN]   Waiting on "));
+      Serial.print(exactBookMatch ? F("mapped ") : F("rack "));
+      Serial.print(F("SW#"));
       Serial.print(limitSwitches[swIdx].id);
       Serial.print(F(" (GPIO"));
       Serial.print(limitSwitches[swIdx].pin);
@@ -6009,111 +6163,346 @@ void handleBookScan(const char* uid) {
       Serial.print(limitSwitches[swIdx].rack);
       Serial.print(F(" Slot"));
       Serial.print(limitSwitches[swIdx].slot);
-      Serial.print(F(") -> State: "));
-      Serial.println(swPresent ? F("BOOK PRESENT (LOW)") : F("EMPTY (HIGH)"));
+      Serial.print(F(") | Pre-scan: "));
+      Serial.println(initialAllPresent[swIdx]
+                         ? F("PRESENT (already active; waiting release & fresh placement)")
+                         : F("EMPTY (ready for book placement)"));
     }
 
-    // Queue BOOK_PROCESSED to Firestore
-    char note[160];
-    if (swIdx >= 0) {
-      snprintf(note, sizeof(note), "Student authenticated & book mapped to Shelf %u, Rack %u (SW#%u: %s)",
-               foundBook.shelf, foundBook.rack, (unsigned int)limitSwitches[swIdx].id, swPresent ? "PRESENT" : "EMPTY");
-    } else {
-      snprintf(note, sizeof(note), "Student authenticated & book mapped to Shelf %u, Rack %u",
-               foundBook.shelf, foundBook.rack);
-    }
-    queueFirestoreLog("BOOK_PROCESSED",
-                      activeStudentName,
-                      activeStudentUID,
-                      activeLoginTime,
-                      foundBook.title,
-                      uid,
-                      foundBook.shelf,
-                      foundBook.rack,
-                      note);
+    // Wait up to BOOK_PLACEMENT_TIMEOUT_MS (20s) while guiding on LCD + non-blocking title scroll + countdown
+    unsigned long waitStart = millis();
+    unsigned long lastTitleScrollStepMs = waitStart;
+    size_t titleLen = strlen(foundBook.title);
+    int totalScrollSteps = (titleLen > 16) ? ((int)titleLen - 16) : 0;
+    int scrollSpeedMs = (titleLen > 45) ? 140 : ((titleLen > 25) ? 170 : 210);
+    int scrollStep = 0;
+    bool titlePhaseDone = false;
+    unsigned long titlePauseEndMs = waitStart + ((totalScrollSteps > 0) ? 700UL : 2200UL);
+    bool titleFinalHoldStarted = false;
+    unsigned long lastCountdownSecShown = 999UL;
 
-    // Display book title + "Shelf:X  Rack:Y" on 16x2 LCD and hold LED zone lit for 8s
-    // Keep limit switches and LAN dashboard responsive during guidance window
-    displayBookLocationGuidance(foundBook.title, foundBook.shelf, foundBook.rack);
-    unsigned long guideStart = millis();
-    while (millis() - guideStart < 8000) {
+    char shelfLine[20];
+    snprintf(shelfLine, sizeof(shelfLine), "Shelf:%u  Rack:%u", (unsigned int)foundBook.shelf, (unsigned int)foundBook.rack);
+
+    wakeLcdBacklight();
+    strncpy(lastLcdLine1, foundBook.title, sizeof(lastLcdLine1) - 1);
+    lastLcdLine1[sizeof(lastLcdLine1) - 1] = '\0';
+    strncpy(lastLcdLine2, shelfLine, sizeof(lastLcdLine2) - 1);
+    lastLcdLine2[sizeof(lastLcdLine2) - 1] = '\0';
+    lcdWriteScreen16x2(foundBook.title, shelfLine);
+
+    bool bookPlaced = false;
+    int placedSwitchIdx = -1;
+
+    while ((millis() - waitStart) < BOOK_PLACEMENT_TIMEOUT_MS) {
+      unsigned long nowMs = millis();
+      lastUserActivityTime = nowMs;
+
+      // Poll debounced limit switches & background LAN/Wi-Fi/CLI tasks every ~20ms
       updateLimitSwitches();
       handleDashboardServer();
-      delay(50);
+      handleWiFiProvisioning();
+      checkSerialCommands();
+
+      // Check immediately if any target switch became active (book placed!)
+      for (size_t k = 0; k < targetSwCount; k++) {
+        int swIdx = targetSwIndices[k];
+        bool isNowPresent = false;
+        portENTER_CRITICAL(&limitSwMux);
+        isNowPresent = limitSwitches[swIdx].present;
+        portEXIT_CRITICAL(&limitSwMux);
+
+        if (!isNowPresent) {
+          sawEmptyForTarget[k] = true;
+        }
+        if (isNowPresent && sawEmptyForTarget[k]) {
+          bookPlaced = true;
+          placedSwitchIdx = swIdx;
+          break;
+        }
+      }
+      if (bookPlaced) {
+        break;
+      }
+
+      // Warn in Serial/Dashboard if patron places the book on a switch belonging to another shelf/rack
+      for (size_t i = 0; i < NUM_LIMIT_SWITCHES; i++) {
+        if (isTargetSwitch[i] || wrongSwitchWarned[i]) continue;
+        bool nowOther = false;
+        portENTER_CRITICAL(&limitSwMux);
+        nowOther = limitSwitches[i].present;
+        portEXIT_CRITICAL(&limitSwMux);
+        if (!initialAllPresent[i] && nowOther) {
+          wrongSwitchWarned[i] = true;
+          Serial.print(F("[WARN]     Book placed on WRONG switch SW#"));
+          Serial.print(limitSwitches[i].id);
+          Serial.print(F(" (S"));
+          Serial.print(limitSwitches[i].shelf);
+          Serial.print(F(" R"));
+          Serial.print(limitSwitches[i].rack);
+          Serial.print(F(") instead of S"));
+          Serial.print(foundBook.shelf);
+          Serial.print(F(" R"));
+          Serial.println(foundBook.rack);
+          char wMsg[96];
+          snprintf(wMsg, sizeof(wMsg), "Wrong slot pressed: SW#%u (S%uR%u), expected S%uR%u",
+                   (unsigned int)limitSwitches[i].id, (unsigned int)limitSwitches[i].shelf,
+                   (unsigned int)limitSwitches[i].rack, (unsigned int)foundBook.shelf, (unsigned int)foundBook.rack);
+          addDashboardLog("SENSOR", "WRONG-SLOT", wMsg);
+        }
+      }
+
+      // Non-blocking LCD title scroll -> then live shelf/rack & placement countdown
+      if (!titlePhaseDone) {
+        if (totalScrollSteps == 0) {
+          if (nowMs >= titlePauseEndMs) {
+            titlePhaseDone = true;
+          }
+        } else {
+          if (scrollStep == 0) {
+            if (nowMs >= titlePauseEndMs) {
+              scrollStep = 1;
+              lastTitleScrollStepMs = nowMs;
+              char frame[17];
+              strncpy(frame, foundBook.title + scrollStep, 16);
+              frame[16] = '\0';
+              lcdWriteRowPadded(0, frame);
+            }
+          } else if (scrollStep < totalScrollSteps) {
+            if (nowMs - lastTitleScrollStepMs >= (unsigned long)scrollSpeedMs) {
+              lastTitleScrollStepMs = nowMs;
+              scrollStep++;
+              char frame[17];
+              strncpy(frame, foundBook.title + scrollStep, 16);
+              frame[16] = '\0';
+              lcdWriteRowPadded(0, frame);
+              if (scrollStep == totalScrollSteps) {
+                titleFinalHoldStarted = true;
+                titlePauseEndMs = nowMs + 600;
+              }
+            }
+          } else if (titleFinalHoldStarted && nowMs >= titlePauseEndMs) {
+            titlePhaseDone = true;
+          }
+        }
+      } else {
+        unsigned long elapsedMs = nowMs - waitStart;
+        unsigned long remSec = (elapsedMs < BOOK_PLACEMENT_TIMEOUT_MS)
+                                   ? ((BOOK_PLACEMENT_TIMEOUT_MS - elapsedMs + 999UL) / 1000UL)
+                                   : 0UL;
+        if (remSec != lastCountdownSecShown) {
+          lastCountdownSecShown = remSec;
+          char countLine[20];
+          snprintf(countLine, sizeof(countLine), "Place Book (%2lus)", remSec);
+          strncpy(lastLcdLine1, shelfLine, sizeof(lastLcdLine1) - 1);
+          lastLcdLine1[sizeof(lastLcdLine1) - 1] = '\0';
+          strncpy(lastLcdLine2, countLine, sizeof(lastLcdLine2) - 1);
+          lastLcdLine2[sizeof(lastLcdLine2) - 1] = '\0';
+          lcdWriteScreen16x2(shelfLine, countLine);
+
+          Serial.print(F("[TIMER]    Waiting for book return on Shelf "));
+          Serial.print(foundBook.shelf);
+          Serial.print(F(", Rack "));
+          Serial.print(foundBook.rack);
+          Serial.print(F(": "));
+          Serial.print(remSec);
+          Serial.println(F("s remaining"));
+        }
+      }
+
+      delay(20);
     }
 
-    // Turn off LED strip, schedule immediate post-round sync, and reset to ready state
-    clearLedStrip();
-    triggerPostRoundSync = true;
-    Serial.println(F("[AUTH-SYNC] Completed one full book round. Scheduled immediate background cloud sync."));
-    resetSystem();
-    return;
+    if (bookPlaced && placedSwitchIdx >= 0) {
+      // SUCCESSFUL RETURN: Limit switch went active -> Book kept cleanly!
+      Serial.print(F("[RETURN]   BOOK RETURNED SUCCESSFULLY! Verified on SW#"));
+      Serial.print(limitSwitches[placedSwitchIdx].id);
+      Serial.print(F(" (GPIO"));
+      Serial.print(limitSwitches[placedSwitchIdx].pin);
+      Serial.print(F(" | S"));
+      Serial.print(limitSwitches[placedSwitchIdx].shelf);
+      Serial.print(F(" R"));
+      Serial.print(limitSwitches[placedSwitchIdx].rack);
+      Serial.print(F(" Slot"));
+      Serial.print(limitSwitches[placedSwitchIdx].slot);
+      Serial.println(F(")"));
+
+      char okNote[160];
+      snprintf(okNote, sizeof(okNote), "Book returned & verified placed on Shelf %u, Rack %u (SW#%u Slot %u PRESENT)",
+               foundBook.shelf, foundBook.rack,
+               (unsigned int)limitSwitches[placedSwitchIdx].id,
+               (unsigned int)limitSwitches[placedSwitchIdx].slot);
+
+      // Dispatch immediately to Firestore 'library_logs/records/successful'
+      queueFirestoreLog("BOOK_RETURNED",
+                        activeStudentName,
+                        activeStudentUID,
+                        activeLoginTime,
+                        foundBook.title,
+                        uid,
+                        foundBook.shelf,
+                        foundBook.rack,
+                        okNote,
+                        FIRESTORE_COL_SUCCESSFUL);
+
+      highlightShelfZone(targetZoneIndex, stripColor(0, 255, 0), true);
+      showMessage("Book Returned!  ", "  Successful!   ");
+      delay(25);
+      indicateSuccess(2, 120);
+      delay(15);
+      lcdWriteScreen16x2("Book Returned!  ", "  Successful!   ");
+      lcd.backlight();
+      digitalWrite(GREEN_LED_PIN, HIGH);
+
+      unsigned long holdEnd = millis() + 2500;
+      while (millis() < holdEnd) {
+        handleDashboardServer();
+        handleWiFiProvisioning();
+        delay(25);
+      }
+
+      clearLedStrip();
+      digitalWrite(GREEN_LED_PIN, LOW);
+      triggerPostRoundSync = true;
+      Serial.println(F("[AUTH-SYNC] Completed verified book return round. Scheduled background cloud sync."));
+      resetSystem(true);
+      return;
+    } else {
+      // UNSUCCESSFUL RETURN: Wait timer expired and book was NOT kept on the switch!
+      Serial.print(F("[WARN]     RETURN FAILED! Student \""));
+      Serial.print(activeStudentName);
+      Serial.print(F("\" scanned \""));
+      Serial.print(foundBook.title);
+      Serial.print(F("\" but did NOT place it on Shelf "));
+      Serial.print(foundBook.shelf);
+      Serial.print(F(", Rack "));
+      Serial.print(foundBook.rack);
+      Serial.print(F(" within "));
+      Serial.print(BOOK_PLACEMENT_TIMEOUT_MS / 1000);
+      Serial.println(F("s!"));
+
+      char failNote[160];
+      snprintf(failNote, sizeof(failNote),
+               "Scanned student+book but book NOT placed on Shelf %u, Rack %u within %us (SW#%u stayed EMPTY)",
+               foundBook.shelf, foundBook.rack,
+               (unsigned int)(BOOK_PLACEMENT_TIMEOUT_MS / 1000),
+               (unsigned int)limitSwitches[targetSwIndices[0]].id);
+
+      // Dispatch immediately to Firestore 'library_logs/records/unsuccessful'
+      queueFirestoreLog("BOOK_NOT_RETURNED",
+                        activeStudentName,
+                        activeStudentUID,
+                        activeLoginTime,
+                        foundBook.title,
+                        uid,
+                        foundBook.shelf,
+                        foundBook.rack,
+                        failNote,
+                        FIRESTORE_COL_UNSUCCESSFUL);
+      addDashboardLog("ERROR", "NOT_RETURNED", failNote);
+
+      digitalWrite(GREEN_LED_PIN, LOW);
+      highlightShelfZone(targetZoneIndex, stripColor(255, 0, 0), true);
+
+      showMessage("Warning: Book   ", "Not Returned!   ");
+      delay(25);
+      for (int i = 0; i < 3; i++) {
+        digitalWrite(RED_LED_PIN, HIGH);
+        digitalWrite(BUZZER_PIN, HIGH);
+        delay(200);
+        digitalWrite(RED_LED_PIN, LOW);
+        digitalWrite(BUZZER_PIN, LOW);
+        if (i < 2) delay(150);
+      }
+      delay(15);
+      lcdWriteScreen16x2("Warning: Book   ", "Not Returned!   ");
+      lcd.backlight();
+
+      unsigned long warnEnd = millis() + 3000;
+      while (millis() < warnEnd) {
+        updateLimitSwitches();
+        handleDashboardServer();
+        handleWiFiProvisioning();
+        delay(25);
+      }
+
+      clearLedStrip();
+      triggerPostRoundSync = true;
+      resetSystem(false);
+      return;
+    }
   }
 
   if (bStatus == BOOK_AUTH_SUSPENDED) {
-    // Book tag is marked inactive/suspended in Firestore
+    // Book tag is marked inactive/suspended in Firestore -> anonymous collection audit
     Serial.print(F("[AUTH]     Book tag SUSPENDED (active=false): \""));
     Serial.print(foundBook.title);
     Serial.print(F("\" [UID: "));
     Serial.print(uid);
     Serial.println(F("]"));
 
-    // 2 warning beeps on buzzer + Red LED
-    for (int i = 0; i < 2; i++) {
-      digitalWrite(RED_LED_PIN, HIGH);
-      digitalWrite(BUZZER_PIN, HIGH);
-      delay(150);
-      digitalWrite(RED_LED_PIN, LOW);
-      digitalWrite(BUZZER_PIN, LOW);
-      if (i < 1) delay(100);
-    }
+    char suspBookReason[160];
+    snprintf(suspBookReason, sizeof(suspBookReason), "Suspended/unavailable book tag scanned at Step 2 (UID: %s)", uid);
+    queueFirestoreLog("BOOK_SUSPENDED", activeStudentName, activeStudentUID, activeLoginTime,
+                      foundBook.title, uid, foundBook.shelf, foundBook.rack, suspBookReason, FIRESTORE_COL_ANONYMOUS);
 
-    // Display suspended message on LCD
-    showMessage("Book Unavailable", " Contact Admin  ");
-    delay(2500);
+    showError("Book Unavailable", " Contact Admin  ", "Suspended book tag scanned at Step 2");
 
-    // Renew session timer (+18s) and restore book prompt
+    // Renew session timer (+18s) and restore 2-line book prompt
     sessionStartTime = millis();
     lastSessionSecondLogged = 0;
     Serial.println(F("[INFO]     Session timer renewed (+18s). Ready for book tag retry..."));
-    showMessage("Tap Your Book...");
+    char retryLine1[32];
+    snprintf(retryLine1, sizeof(retryLine1), "Hi %.13s", activeStudentName);
+    showMessage(retryLine1, "Tap Book Tag... ");
     return;
   }
 
-  // 2. Student card scanned again instead of book tag
+  // 2. Student card scanned again instead of book tag -> anonymous collection audit + clear LCD prompt
   char checkName[128] = "";
   if (verifyStudentWithCache(uid, checkName, sizeof(checkName))) {
     Serial.print(F("[WARN]     Student ID (\""));
     Serial.print(checkName);
     Serial.println(F("\") scanned again instead of a book! Prompting for book tag..."));
-    showError("Please Tap Book ", "Tag (Not ID)    ", "Student ID card tapped during book scan step");
 
-    // Renew session timer (+18s)
+    char wrongBookReason[160];
+    snprintf(wrongBookReason, sizeof(wrongBookReason), "Student ID (%s) tapped during Step 2 instead of book tag", uid);
+    queueFirestoreLog("WRONG_TAG_ORDER", checkName, uid, activeLoginTime, "", "", 0, 0,
+                      wrongBookReason, FIRESTORE_COL_ANONYMOUS);
+
+    showError("Please Tap Book ", "Tag (Not Stu ID)", "Student ID card tapped during book scan step");
+
+    // Renew session timer (+18s) and restore 2-line book prompt
     sessionStartTime = millis();
     lastSessionSecondLogged = 0;
     Serial.println(F("[INFO]     Session timer renewed (+18s). Ready for book tag retry..."));
-    showMessage("Tap Your Book...");
+    char retryLine1[32];
+    snprintf(retryLine1, sizeof(retryLine1), "Hi %.13s", activeStudentName);
+    showMessage(retryLine1, "Tap Book Tag... ");
     return;
   }
 
-  // 3. Unrecognized tag scanned during book scan -> Emergency alarm & SECURITY_ALERT
+  // 3. Unrecognized tag scanned during book scan -> Emergency alarm & SECURITY_ALERT ('anonymous' collection)
   Serial.print(F("[ERROR]    Unrecognized tag UID: "));
   Serial.print(uid);
   Serial.println(F(" during book lookup step!"));
   char reason[160];
   snprintf(reason, sizeof(reason), "Unregistered tag scanned at Step 2 (UID: %s)", uid);
 
-  // Silent Background Cloud Sync: Dispatch SECURITY_ALERT document to Firestore
-  queueFirestoreLog("SECURITY_ALERT", activeStudentName, activeStudentUID, activeLoginTime, "UNKNOWN", uid, 0, 0, reason);
+  // Silent Background Cloud Sync: Dispatch SECURITY_ALERT document to Firestore 'anonymous'
+  queueFirestoreLog("SECURITY_ALERT", activeStudentName, activeStudentUID, activeLoginTime,
+                    "UNKNOWN", uid, 0, 0, reason, FIRESTORE_COL_ANONYMOUS);
 
   // Emergency Alarm: 10 rapid pulses of Red LED + Buzzer across 2 seconds
   showEmergencyAlarm("Unrecognized ID ", "Unknown Book Tag", reason);
 
-  // Renew session timer (+18s) and restore book prompt
+  // Renew session timer (+18s) and restore 2-line book prompt
   sessionStartTime = millis();
   lastSessionSecondLogged = 0;
   Serial.println(F("[INFO]     Session timer renewed (+18s). Ready for book tag retry..."));
-  showMessage("Tap Your Book...");
+  char retryLine1[32];
+  snprintf(retryLine1, sizeof(retryLine1), "Hi %.13s", activeStudentName);
+  showMessage(retryLine1, "Tap Book Tag... ");
 }
 
 // =========================================================================================
@@ -6135,6 +6524,8 @@ void runHardwareDiagnostics() {
   // 1. Initialize I2C Bus & Scan for LCD Display
   Serial.println(F("[BOOT]     Initializing I2C bus and scanning for LCD..."));
   Wire.begin(21, 22); // Explicit SDA=21, SCL=22
+  Wire.setTimeOut(50);
+  Wire.setClock(100000);
   delay(50);
 
   uint8_t targetAddr = LCD_I2C_ADDR;
@@ -6165,6 +6556,8 @@ void runHardwareDiagnostics() {
     Serial.println(targetAddr, HEX);
     lcd = LiquidCrystal_I2C(targetAddr, LCD_COLUMNS, LCD_ROWS);
     lcd.init();
+    Wire.setTimeOut(50);
+    Wire.setClock(100000);
     lcd.backlight();
     lcdBacklightOn = true;
     lastUserActivityTime = millis();
@@ -6721,29 +7114,17 @@ void loop() {
       Serial.print(SESSION_TIMEOUT_MS / 1000);
       Serial.println(F(" seconds."));
 
-      // Silent Background Cloud Sync: Dispatch SESSION_TIMEOUT document to Firestore
+      // Silent Background Cloud Sync: Dispatch SESSION_TIMEOUT document to Firestore 'anonymous'
       char timeoutReason[64];
       snprintf(timeoutReason, sizeof(timeoutReason), "Session expired after %u seconds of inactivity", (unsigned int)(SESSION_TIMEOUT_MS / 1000));
-      queueFirestoreLog("SESSION_TIMEOUT", activeStudentName, activeStudentUID, activeLoginTime, "", "", 0, 0, timeoutReason);
+      queueFirestoreLog("SESSION_TIMEOUT", activeStudentName, activeStudentUID, activeLoginTime, "", "", 0, 0,
+                        timeoutReason, FIRESTORE_COL_ANONYMOUS);
 
       // Auditory and visual timeout notification on LCD and status peripherals
-      showMessage("Session Expired ", "Please Try Again");
-
-      // 2 warning beeps on the buzzer and Red LED flashes
-      for (int i = 0; i < 2; i++) {
-        digitalWrite(RED_LED_PIN, HIGH);
-        digitalWrite(BUZZER_PIN, HIGH);
-        delay(150);
-        digitalWrite(RED_LED_PIN, LOW);
-        digitalWrite(BUZZER_PIN, LOW);
-        if (i < 1) {
-          delay(150);
-        }
-      }
-      delay(1000); // Brief pause so student can read notification
+      showError("Session Expired ", "Please Try Again", "Student did not scan book tag within 18s");
 
       // Revert to WAITING_FOR_STUDENT, clear active session, and restore standby display
-      resetSystem();
+      resetSystem(false);
       return;
     }
   }
