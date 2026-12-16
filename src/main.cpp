@@ -45,6 +45,17 @@
  *   5V (VCC)   | External 5V / MB102  | No (Power)    | Brightness capped at 60/255 for MB102
  *   GND        | Common GND           | No (Fixed)    | Must share common GND with ESP32
  * 
+ * 4b. BOOK PRESENCE LIMIT SWITCHES (4 Test Switches, INPUT_PULLUP to GND)
+ * -----------------------------------------------------------------------------------------
+ *   Layout: Rack 1 = Bottom, Rack 2 = Top | Shelf 1 = Left Side, Shelf 2 = Right Side
+ *   Switch #   | ESP32 GPIO | Physical Assignment        | Notes
+ *  ------------+------------+----------------------------+----------------------------------
+ *   Switch 1   | GPIO 32    | Shelf 1, Rack 1, Slot 1    | Book 1 on S1 R1 (INPUT_PULLUP)
+ *   Switch 2   | GPIO 33    | Shelf 1, Rack 1, Slot 2    | Book 2 on S1 R1 (INPUT_PULLUP)
+ *   Switch 3   | GPIO 14    | Shelf 1, Rack 1, Slot 3    | Book 3 on S1 R1 (INPUT_PULLUP)
+ *   Switch 4   | GPIO 16    | Shelf 1, Rack 2, Slot 1    | Book 1/3 on S1 R2 (INPUT_PULLUP)
+ *   * Wiring: Connect COM -> GND, NO -> GPIO (Book present = pressed = LOW; empty = HIGH).
+ * 
  * 5. INTERACTIVE SERIAL MONITOR COMMANDS (115200 Baud)
  * -----------------------------------------------------------------------------------------
  *   Scope    | Command      | Action & Behavior
@@ -62,6 +73,7 @@
  *            | testlcd      | Tests 16x2 I2C LCD bus ACK & backlight (no LCD display).
  *            | testserial   | Tests USB Serial UART 115200 link (no LCD display).
  *            | testrfid     | Tests RC522 SPI reader & antenna registers (no LCD display).
+ *            | testswitches | Tests all 4 limit switches & mapped books (no LCD display).
  *            | testinternet | Tests Wi-Fi, DNS, HTTPS TCP:443, NTP & Firebase (no LCD).
  *  ----------+--------------+--------------------------------------------------------------
  *   System   | all          | ESP32 Task Manager: Displays live FreeRTOS tasks on Core 0 & 1,
@@ -130,6 +142,7 @@
 #include <esp_task_wdt.h>
 #include <esp_idf_version.h>
 #include <vector>
+#include <algorithm>
 #include "secrets.h"
 
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
@@ -173,6 +186,14 @@ inline esp_err_t esp_task_wdt_init(uint32_t timeout_sec, bool panic) {
 #define LED_STRIP_PIN         13      // Data In (DIN) pin for WS2812B LED strip
 #define NUM_LEDS              60      // Total LEDs on strip (indices 0-59)
 #define LED_STRIP_BRIGHTNESS  60      // Safe brightness cap (0-255) for MB102 breadboard power supply
+
+// Book Presence Limit Switches (4 Test Switches, wired COM->GND / NO->GPIO with internal INPUT_PULLUP)
+#define LIMIT_SW_1_PIN        32      // Shelf 1 (Left), Rack 1 (Bottom), Book Slot 1
+#define LIMIT_SW_2_PIN        33      // Shelf 1 (Left), Rack 1 (Bottom), Book Slot 2
+#define LIMIT_SW_3_PIN        14      // Shelf 1 (Left), Rack 1 (Bottom), Book Slot 3
+#define LIMIT_SW_4_PIN        16      // Shelf 1 (Left), Rack 2 (Top),    Book Slot 1 (1 of 3)
+#define LIMIT_SW_ACTIVE_STATE LOW     // LOW when book presses switch to GND (INPUT_PULLUP)
+#define LIMIT_SW_DEBOUNCE_MS  50      // 50ms mechanical contact debounce window
 
 // LCD I2C Configuration
 #define LCD_I2C_ADDR          0x27    // Standard I2C address (0x27 or 0x3F)
@@ -333,14 +354,42 @@ struct ShelfZone {
   uint16_t endLed;      // Inclusive end LED index (0..59)
 };
 
-// 4 shelf/rack zones dividing the 60 LEDs into 15-LED segments (0-14, 15-29, 30-44, 45-59)
+// 4 shelf/rack zones dividing the 60 LEDs into 15-LED segments:
+// Shelf 1 = Left Side, Shelf 2 = Right Side | Rack 1 = Bottom, Rack 2 = Top
 const ShelfZone shelfZones[] = {
-  { 1, 1,  0, 14 }, // Zone 0: Shelf 1, Rack 1 (LEDs  0-14)
-  { 2, 1, 15, 29 }, // Zone 1: Shelf 2, Rack 1 (LEDs 15-29)
-  { 3, 1, 30, 44 }, // Zone 2: Shelf 3, Rack 1 (LEDs 30-44)
-  { 4, 3, 45, 59 }  // Zone 3: Shelf 4, Rack 3 (LEDs 45-59)
+  { 1, 1,  0, 14 }, // Zone 0: Shelf 1 (Left),  Rack 1 (Bottom) (LEDs  0-14)
+  { 1, 2, 15, 29 }, // Zone 1: Shelf 1 (Left),  Rack 2 (Top)    (LEDs 15-29)
+  { 2, 1, 30, 44 }, // Zone 2: Shelf 2 (Right), Rack 1 (Bottom) (LEDs 30-44)
+  { 2, 2, 45, 59 }  // Zone 3: Shelf 2 (Right), Rack 2 (Top)    (LEDs 45-59)
 };
 const size_t NUM_SHELF_ZONES = sizeof(shelfZones) / sizeof(shelfZones[0]);
+
+// Structure modeling a physical book-presence limit switch (1 switch pointed per book slot)
+struct LimitSwitchSlot {
+  uint8_t id;                   // Switch number (1..4)
+  uint8_t pin;                  // ESP32 GPIO (INPUT_PULLUP)
+  uint8_t shelf;                // 1 = Left, 2 = Right
+  uint8_t rack;                 // 1 = Bottom, 2 = Top
+  uint8_t slot;                 // Slot index within that shelf+rack (1..3)
+  char mappedBookUID[32];       // Mapped Firestore book UID (empty if unmapped)
+  char mappedBookTitle[128];    // Mapped book title (for Serial & Dashboard)
+  bool hasMappedBook;           // True when pointed to a registered book
+  bool rawState;                // Last raw active reading
+  bool present;                 // Debounced book presence (true = pressed/LOW, false = open/HIGH)
+  unsigned long lastChangeMs;   // Last raw state transition timestamp
+};
+
+// Current 4-switch test configuration:
+// - Shelf 1 (Left), Rack 1 (Bottom): 3 book switches (Slots 1-3)
+// - Shelf 1 (Left), Rack 2 (Top):    1 book switch (Slot 1 out of 3)
+LimitSwitchSlot limitSwitches[] = {
+  { 1, LIMIT_SW_1_PIN, 1, 1, 1, "", "", false, false, false, 0 },
+  { 2, LIMIT_SW_2_PIN, 1, 1, 2, "", "", false, false, false, 0 },
+  { 3, LIMIT_SW_3_PIN, 1, 1, 3, "", "", false, false, false, 0 },
+  { 4, LIMIT_SW_4_PIN, 1, 2, 1, "", "", false, false, false, 0 }
+};
+const size_t NUM_LIMIT_SWITCHES = sizeof(limitSwitches) / sizeof(limitSwitches[0]);
+portMUX_TYPE limitSwMux = portMUX_INITIALIZER_UNLOCKED;
 
 // Structure modeling a Firestore log event for background asynchronous queueing
 struct FirestoreLogEvent {
@@ -601,8 +650,9 @@ enum StudentAuthStatus {
 // Structure representing cached book record in ROM (Preferences NVS)
 struct BookRecord {
   char title[128]; // Supports long titles up to 127 characters
-  uint8_t shelf;   // Physical shelf location
-  uint8_t rack;    // Physical rack location
+  uint8_t shelf;   // Physical shelf location (1 = Left, 2 = Right)
+  uint8_t rack;    // Physical rack location (1 = Bottom, 2 = Top)
+  uint8_t slot;    // Optional assigned limit switch # (1..NUM_LIMIT_SWITCHES, 0 = auto-assign by shelf+rack)
   bool active;     // Active / available status
 };
 
@@ -630,9 +680,14 @@ std::vector<String> getAllROMUIDs();
 bool verifyBookFromROM(const char* uid, BookRecord& outRecord, BookAuthStatus& outStatus);
 bool verifyBookWithCache(const char* uid, BookRecord& outRecord);
 bool getBookFromROM(const char* uid, BookRecord& outRecord);
-void saveBookToROM(const char* uid, const char* title, uint8_t shelf, uint8_t rack, bool active);
+void saveBookToROM(const char* uid, const char* title, uint8_t shelf, uint8_t rack, bool active, uint8_t slot = 0);
 void removeBookFromROM(const char* uid);
 std::vector<String> getAllROMBookUIDs();
+void initLimitSwitches();
+void refreshBookSwitchMappings();
+int findLimitSwitchForBook(const char* uid);
+void updateLimitSwitches();
+bool runLimitSwitchesTest(String& summaryOut);
 void printROMCacheSummary();
 void dumpROMStudents();
 void dumpROMBooks();
@@ -1536,7 +1591,7 @@ void printAllCommandsHelp() {
   Serial.println();
   Serial.println(F("  HARDWARE & CONNECTIVITY TESTS:"));
   Serial.println(F("    testall      : Test ALL devices & links (Green/Red LEDs, Buzzer, LED Strip,"));
-  Serial.println(F("                   LCD I2C, RC522 RFID, Serial UART, NVS ROM, Wi-Fi/Firebase)."));
+  Serial.println(F("                   LCD I2C, RC522 RFID, Serial UART, Limit Switches, NVS, Wi-Fi)."));
   Serial.println(F("    testled      : Test both indicator LEDs (Green GPIO25 & Red GPIO26) [LCD ON]."));
   Serial.println(F("    testgreen    : Test Green indicator LED (GPIO25) only [LCD ON]."));
   Serial.println(F("                   (Aliases: 'testled green', 'test led green')"));
@@ -1547,6 +1602,8 @@ void printAllCommandsHelp() {
   Serial.println(F("    testlcd      : Test 16x2 I2C LCD bus ACK (0x27/0x3F) & backlight [NO LCD]."));
   Serial.println(F("    testserial   : Test USB Serial Monitor UART (115200 baud) [NO LCD]."));
   Serial.println(F("    testrfid     : Test RC522 RFID SPI reader & antenna registers [NO LCD]."));
+  Serial.println(F("    testswitches : Test 4 book limit switches (INPUT_PULLUP) & mappings [NO LCD]."));
+  Serial.println(F("                   (Aliases: 'testswitch', 'switches')"));
   Serial.println(F("    testinternet : Test Wi-Fi, DNS, HTTPS TCP:443, NTP & Firebase [NO LCD]."));
   Serial.println(F("                   (Alias: 'testfirebase')"));
   Serial.println();
@@ -1984,10 +2041,11 @@ bool runAllComponentsTest(String& summaryOut) {
   restoreLcdAfterTest();
 
   // Phase 2: Internal, sensor, storage & online tests (NO LCD display)
-  String lcdSum, rfidSum, serialSum, netSum;
+  String lcdSum, rfidSum, serialSum, swSum, netSum;
   bool lcdOk    = runLcdHardwareTest(lcdSum);
   bool rfidOk   = runRfidTest(rfidSum);
   bool serialOk = runSerialTest(serialSum);
+  bool swOk     = runLimitSwitchesTest(swSum);
 
   // NVS Persistent ROM check
   std::vector<String> sUids = getAllROMUIDs();
@@ -2009,7 +2067,7 @@ bool runAllComponentsTest(String& summaryOut) {
 
   bool netOk = runInternetAndFirebaseTest(netSum);
 
-  bool allOk = greenOk && redOk && buzzerOk && stripOk && lcdOk && rfidOk && serialOk && nvsOk && netOk;
+  bool allOk = greenOk && redOk && buzzerOk && stripOk && lcdOk && rfidOk && serialOk && swOk && nvsOk && netOk;
 
   Serial.println();
   Serial.println(F("================================================================================"));
@@ -2022,8 +2080,9 @@ bool runAllComponentsTest(String& summaryOut) {
   Serial.print(F("  5. 16x2 I2C LCD (SDA21/22)  : ")); Serial.println(lcdOk    ? F("PASS") : F("FAIL"));
   Serial.print(F("  6. RC522 RFID Reader (SPI)  : ")); Serial.println(rfidOk   ? F("PASS") : F("FAIL"));
   Serial.print(F("  7. Serial Monitor (115200)  : ")); Serial.println(serialOk ? F("PASS") : F("FAIL"));
-  Serial.print(F("  8. Persistent NVS ROM       : ")); Serial.println(nvsOk    ? F("PASS") : F("FAIL"));
-  Serial.print(F("  9. Internet & Firebase      : ")); Serial.println(netOk    ? F("PASS") : F("FAIL"));
+  Serial.print(F("  8. Limit Switches (4xGPIO)  : ")); Serial.println(swOk     ? F("PASS") : F("FAIL"));
+  Serial.print(F("  9. Persistent NVS ROM       : ")); Serial.println(nvsOk    ? F("PASS") : F("FAIL"));
+  Serial.print(F(" 10. Internet & Firebase      : ")); Serial.println(netOk    ? F("PASS") : F("FAIL"));
   Serial.println(F("--------------------------------------------------------------------------------"));
   Serial.print(F("  OVERALL SYSTEM STATUS       : "));
   Serial.println(allOk ? F("ALL COMPONENTS PASSED") : F("COMPLETED WITH FAILURES"));
@@ -2036,7 +2095,7 @@ bool runAllComponentsTest(String& summaryOut) {
                " | Buzzer=" + String(buzzerOk ? "PASS" : "FAIL") +
                " | Strip=" + String(stripOk ? "PASS" : "FAIL") +
                " | NVS=" + String(nvsOk ? "PASS" : "FAIL") +
-               " | " + lcdSum + " | " + rfidSum + " | " + serialSum + " | " + netSum;
+               " | " + lcdSum + " | " + rfidSum + " | " + serialSum + " | " + swSum + " | " + netSum;
   return allOk;
 }
 
@@ -3074,15 +3133,16 @@ body{background:radial-gradient(circle at 15% 0%,#1e1b4b 0%,#060913 55%,#020617 
       <div class="kv"><span>Green LED (G25)</span><span id="gLed">--</span></div>
       <div class="kv"><span>Red LED (G26)</span><span id="rLed">--</span></div>
       <div class="kv"><span>Buzzer (G27)</span><span id="buz">--</span></div>
+      <div class="kv"><span>Limit Switches</span><span id="swSum">--</span></div>
     </div>
 
     <div class="card">
       <h2>WS2812B Strip &amp; Storage <span class="badge b-info" id="stripBadge">60 LEDs</span></h2>
       <div class="zones" id="zonesBox">
         <div class="zone" id="z0">Zone 1<br>S1 R1 (0-14)</div>
-        <div class="zone" id="z1">Zone 2<br>S2 R1 (15-29)</div>
-        <div class="zone" id="z2">Zone 3<br>S3 R1 (30-44)</div>
-        <div class="zone" id="z3">Zone 4<br>S4 R3 (45-59)</div>
+        <div class="zone" id="z1">Zone 2<br>S1 R2 (15-29)</div>
+        <div class="zone" id="z2">Zone 3<br>S2 R1 (30-44)</div>
+        <div class="zone" id="z3">Zone 4<br>S2 R2 (45-59)</div>
       </div>
       <div style="margin-top:12px">
         <div class="kv"><span>Wi-Fi SSID / RSSI</span><span id="wifiInfo">--</span></div>
@@ -3168,6 +3228,8 @@ async function poll(){
     document.getElementById('gLed').textContent=d.sensors.greenLed.state?'HIGH (ON)':'LOW (OFF)';
     document.getElementById('rLed').textContent=d.sensors.redLed.state?'HIGH (ON)':'LOW (OFF)';
     document.getElementById('buz').textContent=d.sensors.buzzer.state?'ACTIVE':'IDLE';
+    const sws=d.sensors.switches||[];
+    document.getElementById('swSum').textContent=sws.map(s=>`#${s.id}(S${s.shelf}R${s.rack}:${s.present?'IN':'OUT'})`).join(' ');
 
     const az=d.sensors.strip.activeZone;
     document.getElementById('stripBadge').textContent=az>=0?('Zone '+(az+1)+' Lit'):'Idle (60 LEDs)';
@@ -3259,6 +3321,31 @@ void handleDashboardStatus() {
   json += ",\"redLed\":{\"pin\":" + String(RED_LED_PIN) + ",\"state\":" + String(digitalRead(RED_LED_PIN) == HIGH ? "true" : "false") + "}";
   json += ",\"buzzer\":{\"pin\":" + String(BUZZER_PIN) + ",\"state\":" + String(digitalRead(BUZZER_PIN) == HIGH ? "true" : "false") + "}";
   json += ",\"strip\":{\"pin\":" + String(LED_STRIP_PIN) + ",\"numLeds\":" + String(NUM_LEDS) + ",\"brightness\":" + String(LED_STRIP_BRIGHTNESS) + ",\"activeZone\":" + String(activeLedZone) + "}";
+  json += ",\"switches\":[";
+  for (size_t i = 0; i < NUM_LIMIT_SWITCHES; i++) {
+    bool isPresent = false;
+    bool mapped = false;
+    char bookUid[32] = "";
+    char bookTitle[128] = "";
+    portENTER_CRITICAL(&limitSwMux);
+    isPresent = limitSwitches[i].present;
+    mapped = limitSwitches[i].hasMappedBook;
+    if (mapped) {
+      strncpy(bookUid, limitSwitches[i].mappedBookUID, sizeof(bookUid) - 1);
+      strncpy(bookTitle, limitSwitches[i].mappedBookTitle, sizeof(bookTitle) - 1);
+    }
+    portEXIT_CRITICAL(&limitSwMux);
+    if (i > 0) json += ",";
+    json += "{\"id\":" + String(limitSwitches[i].id);
+    json += ",\"pin\":" + String(limitSwitches[i].pin);
+    json += ",\"shelf\":" + String(limitSwitches[i].shelf);
+    json += ",\"rack\":" + String(limitSwitches[i].rack);
+    json += ",\"slot\":" + String(limitSwitches[i].slot);
+    json += ",\"present\":" + String(isPresent ? "true" : "false");
+    json += ",\"bookUid\":\"" + jsonEscape(bookUid) + "\"";
+    json += ",\"bookTitle\":\"" + jsonEscape(bookTitle) + "\"}";
+  }
+  json += "]";
 
   json += "},\"network\":{";
   json += "\"wifiConnected\":" + String(WiFi.status() == WL_CONNECTED ? "true" : "false");
@@ -3717,10 +3804,27 @@ bool getBookFromROM(const char* uid, BookRecord& outRecord) {
   xSemaphoreGive(nvsMutex);
 
   if (foundInNVS) {
-    // Parse format: title|shelf|rack|active from right to left
-    int p3 = val.lastIndexOf('|');
+    // Parse format: title|shelf|rack|active(|slot) from right to left
+    int pipeCount = 0;
+    for (int i = 0; i < (int)val.length(); i++) {
+      if (val[i] == '|') pipeCount++;
+    }
+
+    int actEnd = val.length();
+    outRecord.slot = 0;
+    if (pipeCount >= 4) {
+      int p4 = val.lastIndexOf('|');
+      if (p4 >= 0) {
+        String slotStr = val.substring(p4 + 1);
+        slotStr.trim();
+        outRecord.slot = (uint8_t)slotStr.toInt();
+        actEnd = p4;
+      }
+    }
+
+    int p3 = val.lastIndexOf('|', actEnd - 1);
     if (p3 >= 0) {
-      String actStr = val.substring(p3 + 1);
+      String actStr = val.substring(p3 + 1, actEnd);
       actStr.trim();
       outRecord.active = (actStr == "1" || actStr == "true");
 
@@ -3754,13 +3858,13 @@ bool getBookFromROM(const char* uid, BookRecord& outRecord) {
 }
 
 // Stores or updates book metadata in persistent ROM (NVS)
-void saveBookToROM(const char* uid, const char* title, uint8_t shelf, uint8_t rack, bool active) {
+void saveBookToROM(const char* uid, const char* title, uint8_t shelf, uint8_t rack, bool active, uint8_t slot) {
   if (!uid || uid[0] == '\0' || !title || title[0] == '\0') return;
   String cleanUID = String(uid);
   cleanUID.trim();
   cleanUID.toUpperCase();
 
-  String val = String(title) + "|" + String(shelf) + "|" + String(rack) + "|" + (active ? "1" : "0");
+  String val = String(title) + "|" + String(shelf) + "|" + String(rack) + "|" + (active ? "1" : "0") + "|" + String(slot);
 
   xSemaphoreTake(nvsMutex, portMAX_DELAY);
   bookPrefs.putString(cleanUID.c_str(), val);
@@ -3786,6 +3890,7 @@ void saveBookToROM(const char* uid, const char* title, uint8_t shelf, uint8_t ra
     bookPrefs.putString("__uids__", uids);
   }
   xSemaphoreGive(nvsMutex);
+  refreshBookSwitchMappings();
 }
 
 // Removes a book from persistent ROM (NVS)
@@ -3836,6 +3941,260 @@ std::vector<String> getAllROMBookUIDs() {
     start = comma + 1;
   }
   return list;
+}
+
+// Maps all synced books 1-to-1 onto physical limit switch slots by explicit slot or (shelf, rack)
+void refreshBookSwitchMappings() {
+  std::vector<String> bookUids = getAllROMBookUIDs();
+  struct SortableBook {
+    String uid;
+    BookRecord rec;
+  };
+  std::vector<SortableBook> books;
+  for (size_t i = 0; i < bookUids.size(); i++) {
+    BookRecord rec;
+    if (getBookFromROM(bookUids[i].c_str(), rec)) {
+      SortableBook sb;
+      sb.uid = bookUids[i];
+      sb.rec = rec;
+      books.push_back(sb);
+    }
+  }
+
+  // Deterministic ordering by title (case-insensitive) then UID so slots map predictably
+  std::sort(books.begin(), books.end(), [](const SortableBook& a, const SortableBook& b) {
+    int cmp = strcasecmp(a.rec.title, b.rec.title);
+    if (cmp != 0) return cmp < 0;
+    return a.uid < b.uid;
+  });
+
+  bool swAssigned[NUM_LIMIT_SWITCHES] = {false};
+  std::vector<bool> bookAssigned(books.size(), false);
+  char newUids[NUM_LIMIT_SWITCHES][32];
+  char newTitles[NUM_LIMIT_SWITCHES][128];
+  for (size_t s = 0; s < NUM_LIMIT_SWITCHES; s++) {
+    newUids[s][0] = '\0';
+    newTitles[s][0] = '\0';
+  }
+
+  // Pass 1: Honor explicit 'slot'/'switch' assignments from Firestore (1..NUM_LIMIT_SWITCHES)
+  for (size_t i = 0; i < books.size(); i++) {
+    uint8_t explicitSlot = books[i].rec.slot;
+    if (explicitSlot >= 1 && explicitSlot <= NUM_LIMIT_SWITCHES) {
+      size_t idx = explicitSlot - 1;
+      if (!swAssigned[idx]) {
+        swAssigned[idx] = true;
+        bookAssigned[i] = true;
+        strncpy(newUids[idx], books[i].uid.c_str(), sizeof(newUids[idx]) - 1);
+        newUids[idx][sizeof(newUids[idx]) - 1] = '\0';
+        strncpy(newTitles[idx], books[i].rec.title, sizeof(newTitles[idx]) - 1);
+        newTitles[idx][sizeof(newTitles[idx]) - 1] = '\0';
+      }
+    }
+  }
+
+  // Pass 2: Auto-map remaining books sequentially to free switches matching their (shelf, rack)
+  for (size_t i = 0; i < books.size(); i++) {
+    if (bookAssigned[i]) continue;
+    for (size_t s = 0; s < NUM_LIMIT_SWITCHES; s++) {
+      if (!swAssigned[s] &&
+          limitSwitches[s].shelf == books[i].rec.shelf &&
+          limitSwitches[s].rack == books[i].rec.rack) {
+        swAssigned[s] = true;
+        bookAssigned[i] = true;
+        strncpy(newUids[s], books[i].uid.c_str(), sizeof(newUids[s]) - 1);
+        newUids[s][sizeof(newUids[s]) - 1] = '\0';
+        strncpy(newTitles[s], books[i].rec.title, sizeof(newTitles[s]) - 1);
+        newTitles[s][sizeof(newTitles[s]) - 1] = '\0';
+        break;
+      }
+    }
+  }
+
+  portENTER_CRITICAL(&limitSwMux);
+  for (size_t s = 0; s < NUM_LIMIT_SWITCHES; s++) {
+    limitSwitches[s].hasMappedBook = swAssigned[s];
+    strncpy(limitSwitches[s].mappedBookUID, newUids[s], sizeof(limitSwitches[s].mappedBookUID) - 1);
+    limitSwitches[s].mappedBookUID[sizeof(limitSwitches[s].mappedBookUID) - 1] = '\0';
+    strncpy(limitSwitches[s].mappedBookTitle, newTitles[s], sizeof(limitSwitches[s].mappedBookTitle) - 1);
+    limitSwitches[s].mappedBookTitle[sizeof(limitSwitches[s].mappedBookTitle) - 1] = '\0';
+  }
+  portEXIT_CRITICAL(&limitSwMux);
+
+  Serial.println(F("[LIMIT-SW] Book <-> Limit Switch Mapping Table:"));
+  for (size_t s = 0; s < NUM_LIMIT_SWITCHES; s++) {
+    Serial.print(F("           SW#"));
+    Serial.print(limitSwitches[s].id);
+    Serial.print(F(" (GPIO"));
+    Serial.print(limitSwitches[s].pin);
+    Serial.print(F(" | S"));
+    Serial.print(limitSwitches[s].shelf);
+    Serial.print(F(" R"));
+    Serial.print(limitSwitches[s].rack);
+    Serial.print(F(" Slot"));
+    Serial.print(limitSwitches[s].slot);
+    Serial.print(F(") -> "));
+    if (swAssigned[s]) {
+      Serial.print(F("\""));
+      Serial.print(newTitles[s]);
+      Serial.print(F("\" ["));
+      Serial.print(newUids[s]);
+      Serial.print(F("] | State: "));
+    } else {
+      Serial.print(F("(Unassigned) | State: "));
+    }
+    Serial.println(limitSwitches[s].present ? F("PRESENT (LOW)") : F("EMPTY (HIGH)"));
+  }
+}
+
+// Initializes all 4 book-presence limit switches with internal INPUT_PULLUP resistors
+void initLimitSwitches() {
+  unsigned long nowMs = millis();
+  portENTER_CRITICAL(&limitSwMux);
+  for (size_t i = 0; i < NUM_LIMIT_SWITCHES; i++) {
+    pinMode(limitSwitches[i].pin, INPUT_PULLUP);
+    bool isPresent = (digitalRead(limitSwitches[i].pin) == LIMIT_SW_ACTIVE_STATE);
+    limitSwitches[i].rawState = isPresent;
+    limitSwitches[i].present = isPresent;
+    limitSwitches[i].lastChangeMs = nowMs;
+  }
+  portEXIT_CRITICAL(&limitSwMux);
+
+  Serial.println(F("[BOOT]     Limit Switches initialized (4x INPUT_PULLUP active-LOW):"));
+  Serial.println(F("           S1 (Left) R1 (Bottom): SW#1=GPIO32, SW#2=GPIO33, SW#3=GPIO14 (3 books)"));
+  Serial.println(F("           S1 (Left) R2 (Top)   : SW#4=GPIO16 (1 of 3 books)"));
+  refreshBookSwitchMappings();
+}
+
+// Returns mapped switch index (0..NUM_LIMIT_SWITCHES-1) for a book UID, or -1 if unmapped
+int findLimitSwitchForBook(const char* uid) {
+  if (!uid || uid[0] == '\0') return -1;
+  int foundIdx = -1;
+  portENTER_CRITICAL(&limitSwMux);
+  for (size_t i = 0; i < NUM_LIMIT_SWITCHES; i++) {
+    if (limitSwitches[i].hasMappedBook && strcasecmp(limitSwitches[i].mappedBookUID, uid) == 0) {
+      foundIdx = (int)i;
+      break;
+    }
+  }
+  portEXIT_CRITICAL(&limitSwMux);
+  return foundIdx;
+}
+
+// Non-blocking debounced limit switch monitor called every loop() iteration
+void updateLimitSwitches() {
+  unsigned long nowMs = millis();
+  for (size_t i = 0; i < NUM_LIMIT_SWITCHES; i++) {
+    bool reading = (digitalRead(limitSwitches[i].pin) == LIMIT_SW_ACTIVE_STATE);
+    if (reading != limitSwitches[i].rawState) {
+      limitSwitches[i].rawState = reading;
+      limitSwitches[i].lastChangeMs = nowMs;
+    }
+
+    if ((nowMs - limitSwitches[i].lastChangeMs) >= LIMIT_SW_DEBOUNCE_MS &&
+        reading != limitSwitches[i].present) {
+      limitSwitches[i].present = reading;
+
+      char bookTitle[128] = "";
+      char bookUid[32] = "";
+      bool mapped = false;
+      portENTER_CRITICAL(&limitSwMux);
+      mapped = limitSwitches[i].hasMappedBook;
+      if (mapped) {
+        strncpy(bookTitle, limitSwitches[i].mappedBookTitle, sizeof(bookTitle) - 1);
+        strncpy(bookUid, limitSwitches[i].mappedBookUID, sizeof(bookUid) - 1);
+      }
+      portEXIT_CRITICAL(&limitSwMux);
+
+      Serial.print(F("[LIMIT-SW] SW#"));
+      Serial.print(limitSwitches[i].id);
+      Serial.print(F(" (GPIO"));
+      Serial.print(limitSwitches[i].pin);
+      Serial.print(F(" | S"));
+      Serial.print(limitSwitches[i].shelf);
+      Serial.print(F(" R"));
+      Serial.print(limitSwitches[i].rack);
+      Serial.print(F(" Slot"));
+      Serial.print(limitSwitches[i].slot);
+      Serial.print(F(")"));
+      if (mapped) {
+        Serial.print(F(" \""));
+        Serial.print(bookTitle);
+        Serial.print(F("\" ["));
+        Serial.print(bookUid);
+        Serial.print(F("]"));
+      }
+      Serial.println(reading ? F(" -> BOOK PLACED (PRESSED/LOW)") : F(" -> BOOK REMOVED (EMPTY/HIGH)"));
+
+      char logMsg[128];
+      snprintf(logMsg, sizeof(logMsg), "SW#%u(G%u S%uR%u#%u) %s -> %s",
+               (unsigned int)limitSwitches[i].id,
+               (unsigned int)limitSwitches[i].pin,
+               (unsigned int)limitSwitches[i].shelf,
+               (unsigned int)limitSwitches[i].rack,
+               (unsigned int)limitSwitches[i].slot,
+               mapped ? bookTitle : "Unassigned",
+               reading ? "PRESENT" : "EMPTY");
+      addDashboardLog("SENSOR", "LIMIT-SW", logMsg);
+    }
+  }
+}
+
+// Tests all 4 INPUT_PULLUP limit switches & prints live book mappings WITHOUT touching LCD
+bool runLimitSwitchesTest(String& summaryOut) {
+  Serial.println(F("---------------------------------------------------"));
+  Serial.println(F("[TEST-SWITCH] Checking 4 Book Limit Switches (INPUT_PULLUP, No LCD output)..."));
+
+  summaryOut = "[TEST-SWITCH] ";
+  for (size_t i = 0; i < NUM_LIMIT_SWITCHES; i++) {
+    int pinLevel = digitalRead(limitSwitches[i].pin);
+    bool isPresent = (pinLevel == LIMIT_SW_ACTIVE_STATE);
+    char bookTitle[128] = "";
+    char bookUid[32] = "";
+    bool mapped = false;
+
+    portENTER_CRITICAL(&limitSwMux);
+    limitSwitches[i].present = isPresent;
+    limitSwitches[i].rawState = isPresent;
+    mapped = limitSwitches[i].hasMappedBook;
+    if (mapped) {
+      strncpy(bookTitle, limitSwitches[i].mappedBookTitle, sizeof(bookTitle) - 1);
+      strncpy(bookUid, limitSwitches[i].mappedBookUID, sizeof(bookUid) - 1);
+    }
+    portEXIT_CRITICAL(&limitSwMux);
+
+    Serial.print(F("              SW#"));
+    Serial.print(limitSwitches[i].id);
+    Serial.print(F(" | GPIO "));
+    Serial.print(limitSwitches[i].pin);
+    Serial.print(F(" | S"));
+    Serial.print(limitSwitches[i].shelf);
+    Serial.print(F(" R"));
+    Serial.print(limitSwitches[i].rack);
+    Serial.print(F(" Slot "));
+    Serial.print(limitSwitches[i].slot);
+    Serial.print(F(" | State: "));
+    Serial.print(isPresent ? F("PRESENT (LOW) ") : F("EMPTY   (HIGH)"));
+    Serial.print(F(" | Book: "));
+    if (mapped) {
+      Serial.print(F("\""));
+      Serial.print(bookTitle);
+      Serial.print(F("\" ["));
+      Serial.print(bookUid);
+      Serial.println(F("]"));
+    } else {
+      Serial.println(F("(Unassigned)"));
+    }
+
+    if (i > 0) summaryOut += " | ";
+    summaryOut += "SW" + String(limitSwitches[i].id) + "(G" + String(limitSwitches[i].pin) +
+                  ",S" + String(limitSwitches[i].shelf) + "R" + String(limitSwitches[i].rack) +
+                  ")=" + String(isPresent ? "PRESENT" : "EMPTY") +
+                  (mapped ? ("[" + String(bookTitle) + "]") : "");
+  }
+  Serial.println(F("[TEST-SWITCH] Limit switch read check PASS (INPUT_PULLUP active-LOW)."));
+  Serial.println(F("---------------------------------------------------"));
+  return true;
 }
 
 // Inspects and logs all student records and books currently stored in persistent ROM (NVS)
@@ -3951,6 +4310,15 @@ void dumpROMBooks() {
         Serial.print(bRec.shelf);
         Serial.print(F(" | Rack: "));
         Serial.print(bRec.rack);
+        int swIdx = findLimitSwitchForBook(bookUids[i].c_str());
+        if (swIdx >= 0) {
+          Serial.print(F(" | SW#"));
+          Serial.print(limitSwitches[swIdx].id);
+          Serial.print(F("(G"));
+          Serial.print(limitSwitches[swIdx].pin);
+          Serial.print(limitSwitches[swIdx].present ? F(":PRESENT") : F(":EMPTY"));
+          Serial.print(F(")"));
+        }
         Serial.print(F(" | Status: "));
         Serial.println(bRec.active ? F("ACTIVE") : F("SUSPENDED"));
       } else {
@@ -4022,6 +4390,15 @@ void dumpAllROMData() {
         Serial.print(bRec.shelf);
         Serial.print(F(" | Rack: "));
         Serial.print(bRec.rack);
+        int swIdx = findLimitSwitchForBook(bookUids[i].c_str());
+        if (swIdx >= 0) {
+          Serial.print(F(" | SW#"));
+          Serial.print(limitSwitches[swIdx].id);
+          Serial.print(F("(G"));
+          Serial.print(limitSwitches[swIdx].pin);
+          Serial.print(limitSwitches[swIdx].present ? F(":PRESENT") : F(":EMPTY"));
+          Serial.print(F(")"));
+        }
         Serial.print(F(" | Status: "));
         Serial.println(bRec.active ? F("ACTIVE") : F("SUSPENDED"));
       } else {
@@ -4128,6 +4505,7 @@ void clearBookROMData() {
   bookPrefs.clear();
   xSemaphoreGive(nvsMutex);
   clearActiveSessionStateOnly();
+  refreshBookSwitchMappings();
 
   Serial.println();
   Serial.println(F("==================================================="));
@@ -4150,6 +4528,7 @@ void clearAllROMData() {
   xSemaphoreGive(nvsMutex);
   // Clear in-memory session credentials without disturbing the LCD display
   clearActiveSessionStateOnly();
+  refreshBookSwitchMappings();
 
   Serial.println();
   Serial.println(F("==================================================="));
@@ -4214,6 +4593,7 @@ void executeCleanResetAndSync() {
   xSemaphoreGive(nvsMutex);
   // Clear in-memory session credentials without disturbing the LCD display
   clearActiveSessionStateOnly();
+  refreshBookSwitchMappings();
 
   if (WiFi.status() != WL_CONNECTED) {
     Serial.println(F("[CLRUPT]    WARN: Wi-Fi currently disconnected. Sync will begin as soon as link connects."));
@@ -5009,6 +5389,7 @@ bool compareAndSyncBooks(bool isBoot, bool &outDiffDetected) {
     String title;
     uint8_t shelf;
     uint8_t rack;
+    uint8_t slot;
     bool active;
   };
   std::vector<BookEntry> romList;
@@ -5020,6 +5401,7 @@ bool compareAndSyncBooks(bool isBoot, bool &outDiffDetected) {
       e.title = String(rec.title);
       e.shelf = rec.shelf;
       e.rack = rec.rack;
+      e.slot = rec.slot;
       e.active = rec.active;
       romList.push_back(e);
     }
@@ -5103,10 +5485,13 @@ bool compareAndSyncBooks(bool isBoot, bool &outDiffDetected) {
 
           static const char* const shelfFieldNames[] = {"shelf"};
           static const char* const rackFieldNames[]  = {"rack"};
+          static const char* const slotFieldNames[]  = {"slot", "switch"};
           bool shelfFound = false;
           bool rackFound  = false;
+          bool slotFound  = false;
           uint8_t shelf = parseFirestoreIntField(docJson, shelfFieldNames, 1, 1, shelfFound);
           uint8_t rack  = parseFirestoreIntField(docJson, rackFieldNames, 1, 1, rackFound);
+          uint8_t slot  = parseFirestoreIntField(docJson, slotFieldNames, 2, 0, slotFound);
 
           // Active parsing
           bool isActive = true;
@@ -5154,6 +5539,7 @@ bool compareAndSyncBooks(bool isBoot, bool &outDiffDetected) {
               e.title = bookTitle;
               e.shelf = shelf;
               e.rack = rack;
+              e.slot = slot;
               e.active = isActive;
               cloudList.push_back(e);
             }
@@ -5212,6 +5598,16 @@ bool compareAndSyncBooks(bool isBoot, bool &outDiffDetected) {
             Serial.print(cloudList[c].rack);
             Serial.println(F(")"));
           }
+          if (cloudList[c].slot != romList[r].slot) {
+            diff = true;
+            Serial.print(F("[BOOK-SYNC] Difference: Switch slot changed for UID "));
+            Serial.print(cloudList[c].uid);
+            Serial.print(F(" ("));
+            Serial.print(romList[r].slot);
+            Serial.print(F(" -> "));
+            Serial.print(cloudList[c].slot);
+            Serial.println(F(")"));
+          }
           if (cloudList[c].active != romList[r].active) {
             diff = true;
             Serial.print(F("[BOOK-SYNC] Difference: Book active status changed for UID "));
@@ -5241,7 +5637,7 @@ bool compareAndSyncBooks(bool isBoot, bool &outDiffDetected) {
     bookPrefs.clear();
     String newUids = "";
     for (size_t i = 0; i < cloudList.size(); i++) {
-      String val = cloudList[i].title + "|" + String(cloudList[i].shelf) + "|" + String(cloudList[i].rack) + "|" + (cloudList[i].active ? "1" : "0");
+      String val = cloudList[i].title + "|" + String(cloudList[i].shelf) + "|" + String(cloudList[i].rack) + "|" + (cloudList[i].active ? "1" : "0") + "|" + String(cloudList[i].slot);
       bookPrefs.putString(cloudList[i].uid.c_str(), val);
       if (newUids.length() > 0) newUids += ",";
       newUids += cloudList[i].uid;
@@ -5261,6 +5657,7 @@ bool compareAndSyncBooks(bool isBoot, bool &outDiffDetected) {
     xSemaphoreGive(nvsMutex);
     Serial.print(F("[BOOK-SYNC] ROM book update complete. Total books cached: "));
     Serial.println(cloudList.size());
+    refreshBookSwitchMappings();
 
     if (!isBoot) {
       outDiffDetected = true;
@@ -5580,10 +5977,38 @@ void handleBookScan(const char* uid) {
     Serial.print(shelfZones[targetZoneIndex].endLed);
     Serial.println(F(") in GREEN"));
 
+    // Resolve mapped limit switch & live presence state
+    int swIdx = findLimitSwitchForBook(uid);
+    bool swPresent = false;
+    if (swIdx >= 0) {
+      swPresent = (digitalRead(limitSwitches[swIdx].pin) == LIMIT_SW_ACTIVE_STATE);
+      portENTER_CRITICAL(&limitSwMux);
+      limitSwitches[swIdx].present = swPresent;
+      limitSwitches[swIdx].rawState = swPresent;
+      portEXIT_CRITICAL(&limitSwMux);
+      Serial.print(F("[LIMIT-SW] Mapped Switch: SW#"));
+      Serial.print(limitSwitches[swIdx].id);
+      Serial.print(F(" (GPIO"));
+      Serial.print(limitSwitches[swIdx].pin);
+      Serial.print(F(" | S"));
+      Serial.print(limitSwitches[swIdx].shelf);
+      Serial.print(F(" R"));
+      Serial.print(limitSwitches[swIdx].rack);
+      Serial.print(F(" Slot"));
+      Serial.print(limitSwitches[swIdx].slot);
+      Serial.print(F(") -> State: "));
+      Serial.println(swPresent ? F("BOOK PRESENT (LOW)") : F("EMPTY (HIGH)"));
+    }
+
     // Queue BOOK_PROCESSED to Firestore
     char note[160];
-    snprintf(note, sizeof(note), "Student authenticated & book mapped to Shelf %u, Rack %u",
-             foundBook.shelf, foundBook.rack);
+    if (swIdx >= 0) {
+      snprintf(note, sizeof(note), "Student authenticated & book mapped to Shelf %u, Rack %u (SW#%u: %s)",
+               foundBook.shelf, foundBook.rack, (unsigned int)limitSwitches[swIdx].id, swPresent ? "PRESENT" : "EMPTY");
+    } else {
+      snprintf(note, sizeof(note), "Student authenticated & book mapped to Shelf %u, Rack %u",
+               foundBook.shelf, foundBook.rack);
+    }
     queueFirestoreLog("BOOK_PROCESSED",
                       activeStudentName,
                       activeStudentUID,
@@ -5806,6 +6231,9 @@ void runHardwareDiagnostics() {
   clearLedStrip();
   logSuccess(F("WS2812B 60-LED strip startup sweep complete (strip cleared)"));
 
+  // 3c. Initialize Book-Presence Limit Switches (4x INPUT_PULLUP) & Map ROM Books
+  initLimitSwitches();
+
   // 4. Print Database Configuration Summary
   Serial.println(F("[BOOT]     Database Configuration:"));
   Serial.println(F("           - Student Roster: Offline-First Cloud Cache (Firestore: student_names / NVS: \"students\")"));
@@ -5929,6 +6357,7 @@ void setup() {
   Serial.println(F("           - 'testlcd'      : Test I2C LCD hardware & backlight [NO LCD]"));
   Serial.println(F("           - 'testserial'   : Test USB Serial UART link [NO LCD]"));
   Serial.println(F("           - 'testrfid'     : Test RC522 RFID SPI reader [NO LCD]"));
+  Serial.println(F("           - 'testswitches' : Test 4 book limit switches & mappings [NO LCD]"));
   Serial.println(F("           - 'testinternet' : Test Wi-Fi, DNS, HTTPS, NTP & Firebase [NO LCD]"));
   Serial.println(F("           System & Task Manager:"));
   Serial.println(F("           - 'all'          : ESP32 Task Manager (RAM, ROM, Core 0 & Core 1 tasks)"));
@@ -5978,7 +6407,7 @@ void checkSerialCommands() {
         if (normCmd == "com") {
           printAllCommandsHelp();
           actionSummary = "Listed all supported ShelfSense Serial CLI commands with descriptions (Serial & Firestore only; no LCD display).";
-          serialOutput = "[COM-LIST] Displayed full command reference for: com, testall, testled, testgreen, testred, teststrip, testbuzzer, testlcd, testserial, testrfid, testinternet, all, rom, upt, clr, clrupt, roms, upts, clrs, clrupts, romb, uptb, clrb, clruptb, wifi, portal, clrwifi.";
+          serialOutput = "[COM-LIST] Displayed full command reference for: com, testall, testled, testgreen, testred, teststrip, testbuzzer, testlcd, testserial, testrfid, testswitches, testinternet, all, rom, upt, clr, clrupt, roms, upts, clrs, clrupts, romb, uptb, clrb, clruptb, wifi, portal, clrwifi.";
         } else if (normCmd == "all") {
           dumpTaskManagerAll();
           actionSummary = "Executed ESP32 Task Manager: dumped dual-core status, FreeRTOS live tasks, RAM heap/stack metrics, and ROM NVS namespaces.";
@@ -6158,29 +6587,33 @@ void checkSerialCommands() {
           bool ok = runRfidTest(serialOutput);
           actionSummary = "Tested RC522 RFID SPI reader and antenna registers without displaying on LCD.";
           execStatus = ok ? "COMPLETED" : "FAILED";
+        } else if (normCmd == "testswitches" || normCmd == "testswitch" || normCmd == "switches") {
+          bool ok = runLimitSwitchesTest(serialOutput);
+          actionSummary = "Tested all 4 INPUT_PULLUP book limit switches and displayed live book-to-switch mappings without displaying on LCD.";
+          execStatus = ok ? "COMPLETED" : "FAILED";
         } else if (normCmd == "testinternet" || normCmd == "testfirebase") {
           bool ok = runInternetAndFirebaseTest(serialOutput);
           actionSummary = "Tested Wi-Fi link, DNS resolution, HTTPS TCP:443 reachability, NTP clock sync, and Firebase Auth/Firestore readiness without displaying on LCD.";
           execStatus = ok ? "COMPLETED" : "FAILED";
         } else if (normCmd == "test") {
           Serial.println(F("[SERIAL] Specify a component to test, or use 'testall':"));
-          Serial.println(F("         'testall', 'testled', 'testgreen', 'testred', 'teststrip', 'testbuzzer', 'testlcd', 'testserial', 'testrfid', 'testinternet'"));
+          Serial.println(F("         'testall', 'testled', 'testgreen', 'testred', 'teststrip', 'testbuzzer', 'testlcd', 'testserial', 'testrfid', 'testswitches', 'testinternet'"));
           actionSummary = "Incomplete 'test' command received; printed available test subcommands.";
-          serialOutput = "[SERIAL] Incomplete 'test' command. Available tests: testall, testled, testgreen, testred, teststrip, testbuzzer, testlcd, testserial, testrfid, testinternet.";
+          serialOutput = "[SERIAL] Incomplete 'test' command. Available tests: testall, testled, testgreen, testred, teststrip, testbuzzer, testlcd, testserial, testrfid, testswitches, testinternet.";
           execStatus = "HELP_SHOWN";
 
         } else {
           Serial.print(F("[SERIAL] Unknown command: '"));
           Serial.print(serialBuffer);
           Serial.println(F("'. Type 'com' for full descriptions. Supported commands:"));
-          Serial.println(F("         Help/Tests: 'com', 'testall', 'testled', 'testgreen', 'testred', 'teststrip', 'testbuzzer', 'testlcd', 'testserial', 'testrfid', 'testinternet'"));
+          Serial.println(F("         Help/Tests: 'com', 'testall', 'testled', 'testgreen', 'testred', 'teststrip', 'testbuzzer', 'testlcd', 'testserial', 'testrfid', 'testswitches', 'testinternet'"));
           Serial.println(F("         System:     'all'"));
           Serial.println(F("         Combined:   'rom', 'upt', 'clr', 'clrupt'"));
           Serial.println(F("         Students:   'roms', 'upts', 'clrs', 'clrupts'"));
           Serial.println(F("         Books:      'romb', 'uptb', 'clrb', 'clruptb'"));
           Serial.println(F("         Wi-Fi:      'wifi', 'portal', 'clrwifi'"));
           actionSummary = "Unrecognized command received in Serial CLI.";
-          serialOutput = "[SERIAL] Unknown command: '" + serialBuffer + "'. Type 'com' for full list. Supported: com, testall, testled, testgreen, testred, teststrip, testbuzzer, testlcd, testserial, testrfid, testinternet, all, rom, roms, romb, upt, upts, uptb, clr, clrs, clrb, clrupt, clrupts, clruptb, wifi, portal, clrwifi.";
+          serialOutput = "[SERIAL] Unknown command: '" + serialBuffer + "'. Type 'com' for full list. Supported: com, testall, testled, testgreen, testred, teststrip, testbuzzer, testlcd, testserial, testrfid, testswitches, testinternet, all, rom, roms, romb, upt, upts, uptb, clr, clrs, clrb, clrupt, clrupts, clruptb, wifi, portal, clrwifi.";
           execStatus = "UNKNOWN_COMMAND";
         }
 
@@ -6210,6 +6643,9 @@ void loop() {
 
   // Check for interactive Serial Monitor commands (e.g. typing "all", "rom", "upt", "clr", "clrupt")
   checkSerialCommands();
+
+  // Poll 4 debounced book-presence limit switches (non-blocking)
+  updateLimitSwitches();
 
   // Periodic 30-second system clock & calendar broadcast to Serial Monitor
   static unsigned long last30sTimePrint = 0;
