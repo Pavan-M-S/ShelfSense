@@ -296,7 +296,8 @@ const unsigned long PORTAL_AUTO_RETRY_INTERVAL_MS  = 25000; // Retry known Wi-Fi
 QueueHandle_t firestoreQueue = NULL;
 QueueHandle_t commandLogQueue = NULL;
 TaskHandle_t firestoreTaskHandle = NULL;
-SemaphoreHandle_t nvsMutex = NULL; // FreeRTOS Thread-Safety Mutex on NVS (Preferences)
+SemaphoreHandle_t nvsMutex = NULL;        // FreeRTOS Thread-Safety Mutex on NVS (Preferences)
+SemaphoreHandle_t pendingCmdMutex = NULL; // FreeRTOS Mutex protecting pendingCommandLogs across Core 0/1
 
 // Cloud Update Notification Flag: set when roster or book catalog diff is detected from Firestore
 volatile bool cloudDataUpdated = false;
@@ -304,9 +305,12 @@ volatile bool cloudDataUpdated = false;
 // Post-Round Cloud Sync Flag: triggers immediate background roster sync after completing one book round
 volatile bool triggerPostRoundSync = false;
 
-// Manual Cloud Sync Flags: triggers immediate on-demand sync via 'upt', 'upts', 'uptb'
+// Manual Cloud Sync & Flush Flags: triggered via Serial commands 'upt', 'upts', 'uptb', 'flushpending'
 volatile bool triggerSyncStudents = false;
 volatile bool triggerSyncBooks = false;
+volatile bool triggerFlushOfflineLogs = false;
+volatile bool sharedInitialSyncDone = false;
+volatile unsigned long sharedLastRosterCheckMs = 0;
 
 // Clean ROM Reset & Sync Flags: triggers ROM clear and fresh sync via 'clrupt', 'clrupts', 'clruptb'
 volatile bool triggerCleanSyncStudents = false;
@@ -718,6 +722,9 @@ void executeCleanResetAndSyncStudents();
 void executeCleanResetAndSyncBooks();
 void executeCleanResetAndSync();
 void dumpTaskManagerAll();
+void dumpPendingTasks(String& summaryOut);
+void dumpPendingLogsDetail(String& summaryOut);
+bool triggerFlushPendingTasks(String& summaryOut);
 void printPeriodicFullTime();
 String captureDetailedStateSummary();
 void queueCommandLog(const String& cmd,
@@ -1021,6 +1028,8 @@ void firestoreSyncTask(void* pvParameters) {
         initialSyncDone = sOk && bOk;
         if (initialSyncDone) {
           lastRosterCheckTime = millis();
+          sharedLastRosterCheckMs = lastRosterCheckTime;
+          sharedInitialSyncDone = true;
           nextSyncMarkIdx = 0;
           Serial.println(F("[AUTH-SYNC] Boot-Time Synchronization completed successfully."));
         } else {
@@ -1030,6 +1039,8 @@ void firestoreSyncTask(void* pvParameters) {
             Serial.println(F("[AUTH-SYNC] Max initial sync attempts reached. Retaining existing local NVS cache."));
             initialSyncDone = true; // Fallback to local NVS cache so normal operation is not blocked
             lastRosterCheckTime = millis();
+            sharedLastRosterCheckMs = lastRosterCheckTime;
+            sharedInitialSyncDone = true;
             nextSyncMarkIdx = 0;
           } else {
             vTaskDelay(pdMS_TO_TICKS(2000));
@@ -1037,9 +1048,14 @@ void firestoreSyncTask(void* pvParameters) {
         }
       }
 
-      // Flush any offline logs buffered in ROM (throttled to every 15 seconds)
-      if (millis() - lastOfflineFlushTime >= OFFLINE_FLUSH_INTERVAL_MS) {
+      // Flush any offline logs buffered in ROM (every 15 seconds, or immediately on 'flushpending')
+      if (triggerFlushOfflineLogs || (millis() - lastOfflineFlushTime >= OFFLINE_FLUSH_INTERVAL_MS)) {
+        bool manualFlush = triggerFlushOfflineLogs;
+        triggerFlushOfflineLogs = false;
         lastOfflineFlushTime = millis();
+        if (manualFlush) {
+          Serial.println(F("[FLUSH]    Immediate pending flush requested! Draining offline logs & queues..."));
+        }
         flushOfflineLogsFromROM();
       }
 
@@ -1052,6 +1068,7 @@ void firestoreSyncTask(void* pvParameters) {
         triggerSyncBooks = false;
         systemRestMode = false;
         lastRosterCheckTime = millis();
+        sharedLastRosterCheckMs = lastRosterCheckTime;
         nextSyncMarkIdx = 0;
         Serial.println(F("---------------------------------------------------"));
         if (syncBoth) {
@@ -1073,6 +1090,7 @@ void firestoreSyncTask(void* pvParameters) {
           vTaskDelay(pdMS_TO_TICKS(500));
         }
         initialSyncDone = true;
+        sharedInitialSyncDone = true;
         if (sDiff || bDiff) {
           cloudDataUpdated = true;
         } else {
@@ -1090,6 +1108,7 @@ void firestoreSyncTask(void* pvParameters) {
         triggerCleanSyncBooks = false;
         systemRestMode = false;
         lastRosterCheckTime = millis();
+        sharedLastRosterCheckMs = lastRosterCheckTime;
         nextSyncMarkIdx = 0;
         Serial.println(F("---------------------------------------------------"));
         if (cleanBoth) {
@@ -1111,6 +1130,7 @@ void firestoreSyncTask(void* pvParameters) {
           vTaskDelay(pdMS_TO_TICKS(500));
         }
         initialSyncDone = true;
+        sharedInitialSyncDone = true;
         if (sOk && bOk) {
           Serial.println(F("[CLRUPT]    Fresh download complete and cached in ROM!"));
           cleanSyncFinished = true;
@@ -1127,6 +1147,7 @@ void firestoreSyncTask(void* pvParameters) {
         if (uxQueueMessagesWaiting(firestoreQueue) == 0) {
           triggerPostRoundSync = false;
           lastRosterCheckTime = millis();
+          sharedLastRosterCheckMs = lastRosterCheckTime;
           nextSyncMarkIdx = 0;
           Serial.println(F("---------------------------------------------------"));
           Serial.println(F("[AUTH-SYNC] Completed one full book round! Running background cloud sync..."));
@@ -1164,6 +1185,7 @@ void firestoreSyncTask(void* pvParameters) {
           }
         } else {
           lastRosterCheckTime = millis();
+          sharedLastRosterCheckMs = lastRosterCheckTime;
           nextSyncMarkIdx = 0;
           Serial.println(F("[AUTH-SYNC] 20s idle interval elapsed. Checking Firestore 'student_names' vs ROM..."));
           bool studentDiff = false;
@@ -1179,6 +1201,7 @@ void firestoreSyncTask(void* pvParameters) {
             cloudDataUpdated = true;
           }
           lastRosterCheckTime = millis();
+          sharedLastRosterCheckMs = lastRosterCheckTime;
           nextSyncMarkIdx = 0;
         }
       }
@@ -1287,8 +1310,14 @@ void firestoreSyncTask(void* pvParameters) {
           Serial.print(F(" | Reason: "));
           Serial.println(fbdo.errorReason());
           fbdo.clear();
+          bool buffered = false;
+          if (pendingCmdMutex != NULL) xSemaphoreTake(pendingCmdMutex, portMAX_DELAY);
           if (pendingCommandLogs.size() < 10) {
             pendingCommandLogs.push_back(cmdEvent);
+            buffered = true;
+          }
+          if (pendingCmdMutex != NULL) xSemaphoreGive(pendingCmdMutex);
+          if (buffered) {
             Serial.print(F("[COMMANDS-LOG] Stored '"));
             Serial.print(cmdEvent->command);
             Serial.println(F("' log in memory for background retry upon reconnect."));
@@ -1300,8 +1329,14 @@ void firestoreSyncTask(void* pvParameters) {
         }
         Serial.println(F("---------------------------------------------------"));
       } else {
+        bool buffered = false;
+        if (pendingCmdMutex != NULL) xSemaphoreTake(pendingCmdMutex, portMAX_DELAY);
         if (pendingCommandLogs.size() < 10) {
           pendingCommandLogs.push_back(cmdEvent);
+          buffered = true;
+        }
+        if (pendingCmdMutex != NULL) xSemaphoreGive(pendingCmdMutex);
+        if (buffered) {
           Serial.print(F("[COMMANDS-LOG] Network link offline. Buffered '"));
           Serial.print(cmdEvent->command);
           Serial.println(F("' log in memory for background retry upon reconnect."));
@@ -1313,10 +1348,16 @@ void firestoreSyncTask(void* pvParameters) {
     }
 
     // Flush any pending command logs buffered during offline state
-    if (!pendingCommandLogs.empty() && WiFi.status() == WL_CONNECTED && Firebase.ready()) {
-      CommandLogItem* pendingItem = pendingCommandLogs.front();
-      pendingCommandLogs.erase(pendingCommandLogs.begin());
-
+    CommandLogItem* pendingItem = nullptr;
+    if (WiFi.status() == WL_CONNECTED && Firebase.ready()) {
+      if (pendingCmdMutex != NULL) xSemaphoreTake(pendingCmdMutex, portMAX_DELAY);
+      if (!pendingCommandLogs.empty()) {
+        pendingItem = pendingCommandLogs.front();
+        pendingCommandLogs.erase(pendingCommandLogs.begin());
+      }
+      if (pendingCmdMutex != NULL) xSemaphoreGive(pendingCmdMutex);
+    }
+    if (pendingItem != nullptr) {
       FirebaseJson cmdContent;
       cmdContent.set("fields/command/stringValue", pendingItem->command);
       cmdContent.set("fields/timestamp/stringValue", pendingItem->timestamp);
@@ -1348,7 +1389,9 @@ void firestoreSyncTask(void* pvParameters) {
         Serial.print(F(" | Reason: "));
         Serial.println(fbdo.errorReason());
         fbdo.clear();
+        if (pendingCmdMutex != NULL) xSemaphoreTake(pendingCmdMutex, portMAX_DELAY);
         pendingCommandLogs.insert(pendingCommandLogs.begin(), pendingItem);
+        if (pendingCmdMutex != NULL) xSemaphoreGive(pendingCmdMutex);
         vTaskDelay(pdMS_TO_TICKS(2000));
       }
     }
@@ -1675,8 +1718,14 @@ void printAllCommandsHelp() {
   Serial.println(F("    testinternet : Test Wi-Fi, DNS, HTTPS TCP:443, NTP & Firebase [NO LCD]."));
   Serial.println(F("                   (Alias: 'testfirebase')"));
   Serial.println();
-  Serial.println(F("  SYSTEM & TASK MANAGER:"));
+  Serial.println(F("  SYSTEM, TASK MANAGER & PENDING QUEUES:"));
   Serial.println(F("    all          : ESP32 Task Manager (Core 0/1 tasks, heap RAM, stack, ROM)."));
+  Serial.println(F("    pending      : Show all pending background tasks, sync flags, queues & timers [NO LCD]."));
+  Serial.println(F("                   (Aliases: 'pendingtasks', 'tasks')"));
+  Serial.println(F("    pendinglogs  : Inspect all pending offline ROM logs & RAM upload queues [NO LCD]."));
+  Serial.println(F("                   (Aliases: 'offlogs', 'queues')"));
+  Serial.println(F("    flushpending : Immediately drain offline ROM logs, command queue & cloud sync [NO LCD]."));
+  Serial.println(F("                   (Aliases: 'flush', 'runpending')"));
   Serial.println();
   Serial.println(F("  COMBINED ROM & CLOUD SYNC (STUDENTS + BOOKS):"));
   Serial.println(F("    rom          : Inspect all NVS ROM data (students, books, offline logs, RAM)."));
@@ -5212,7 +5261,247 @@ void dumpTaskManagerAll() {
   Serial.println();
 }
 
-// Periodic (every 20s) & Boot-Time Roster Synchronization with Diff Detection
+// Displays all currently pending background tasks, timers, sync flags, queues & FreeRTOS tasks (No LCD)
+void dumpPendingTasks(String& summaryOut) {
+  UBaseType_t fqWaiting = (firestoreQueue != NULL) ? uxQueueMessagesWaiting(firestoreQueue) : 0;
+  UBaseType_t cqWaiting = (commandLogQueue != NULL) ? uxQueueMessagesWaiting(commandLogQueue) : 0;
+
+  xSemaphoreTake(nvsMutex, portMAX_DELAY);
+  uint16_t offCount = offlineLogsPrefs.getUShort("count", 0);
+  xSemaphoreGive(nvsMutex);
+
+  size_t cmdBufCount = 0;
+  std::vector<String> cmdBufList;
+  if (pendingCmdMutex != NULL) xSemaphoreTake(pendingCmdMutex, portMAX_DELAY);
+  cmdBufCount = pendingCommandLogs.size();
+  for (size_t i = 0; i < pendingCommandLogs.size(); i++) {
+    if (pendingCommandLogs[i] != nullptr) {
+      cmdBufList.push_back(pendingCommandLogs[i]->command + " (" + pendingCommandLogs[i]->docId + ")");
+    }
+  }
+  if (pendingCmdMutex != NULL) xSemaphoreGive(pendingCmdMutex);
+
+  Serial.println();
+  Serial.println(F("================================================================================"));
+  Serial.println(F("                    SHELFSENSE PENDING TASKS & QUEUES SUMMARY                   "));
+  Serial.println(F("================================================================================"));
+
+  // 1. Active User / Session Timers
+  Serial.println(F("[1] ACTIVE PATRON SESSION & TIMERS:"));
+  Serial.print(F("    • FSM State         : "));
+  Serial.print(getStateName(currentState));
+  if (currentState == WAITING_FOR_BOOK && sessionStartTime > 0) {
+    unsigned long elMs = millis() - sessionStartTime;
+    unsigned long remSec = (elMs < SESSION_TIMEOUT_MS) ? ((SESSION_TIMEOUT_MS - elMs + 999UL) / 1000UL) : 0UL;
+    Serial.print(F(" | Student: \""));
+    Serial.print(activeStudentName);
+    Serial.print(F("\" | Timeout in: "));
+    Serial.print(remSec);
+    Serial.println(F("s"));
+  } else {
+    Serial.println(F(" (No active student-to-book wait timer)"));
+  }
+
+  Serial.print(F("    • Auto 20s ROM Sync : "));
+  if (!sharedInitialSyncDone) {
+    Serial.println(F("Waiting for initial boot sync to finish"));
+  } else if (systemRestMode) {
+    Serial.println(F("PAUSED (System in REST_MODE after 'clr')"));
+  } else if (WiFi.status() != WL_CONNECTED) {
+    Serial.println(F("PAUSED (Wi-Fi disconnected)"));
+  } else if (currentState != WAITING_FOR_STUDENT) {
+    Serial.println(F("DEFERRED (Patron session active)"));
+  } else {
+    unsigned long elSync = millis() - sharedLastRosterCheckMs;
+    unsigned long remSyncSec = (elSync < 20000UL) ? ((20000UL - elSync + 999UL) / 1000UL) : 0UL;
+    Serial.print(F("Next student & book check in "));
+    Serial.print(remSyncSec);
+    Serial.println(F("s"));
+  }
+
+  // 2. Pending Cloud / Sync Flags
+  Serial.println(F("[2] PENDING CLOUD & SYNC TRIGGERS:"));
+  Serial.print(F("    • Initial Boot Sync   : ")); Serial.println(sharedInitialSyncDone ? F("DONE") : F("PENDING"));
+  Serial.print(F("    • Students Sync Flag  : ")); Serial.println(triggerSyncStudents ? F("QUEUED") : F("IDLE"));
+  Serial.print(F("    • Books Sync Flag     : ")); Serial.println(triggerSyncBooks ? F("QUEUED") : F("IDLE"));
+  Serial.print(F("    • Clean Students Sync : ")); Serial.println(triggerCleanSyncStudents ? F("QUEUED") : F("IDLE"));
+  Serial.print(F("    • Clean Books Sync    : ")); Serial.println(triggerCleanSyncBooks ? F("QUEUED") : F("IDLE"));
+  Serial.print(F("    • Post-Round Sync     : ")); Serial.println(triggerPostRoundSync ? F("QUEUED") : F("IDLE"));
+  Serial.print(F("    • Manual Log Flush    : ")); Serial.println(triggerFlushOfflineLogs ? F("QUEUED") : F("IDLE"));
+  Serial.print(F("    • LCD Update Notice   : ")); Serial.println(cloudDataUpdated ? F("PENDING DISPLAY") : F("IDLE"));
+  Serial.print(F("    • Captive Portal AP   : "));
+  if (captivePortalRunning) {
+    Serial.print(F("ACTIVE (Clients attached: "));
+    Serial.print(WiFi.softAPgetStationNum());
+    Serial.println(F(")"));
+  } else if (WiFi.status() != WL_CONNECTED && wifiDisconnectedStartTime > 0) {
+    unsigned long offMs = millis() - wifiDisconnectedStartTime;
+    unsigned long graceRem = (offMs < WIFI_DISCONNECT_GRACE_PERIOD_MS) ? ((WIFI_DISCONNECT_GRACE_PERIOD_MS - offMs) / 1000UL) : 0UL;
+    Serial.print(F("INACTIVE (Wi-Fi grace period: "));
+    Serial.print(graceRem);
+    Serial.println(F("s left)"));
+  } else {
+    Serial.println(F("INACTIVE (Wi-Fi STA connected)"));
+  }
+
+  // 3. Pending Upload Queues & Offline ROM Logs
+  Serial.println(F("[3] PENDING UPLOAD QUEUES & OFFLINE BUFFERS:"));
+  Serial.print(F("    • RAM firestoreQueue  : ")); Serial.print(fqWaiting); Serial.println(F(" / 10 event(s)"));
+  Serial.print(F("    • RAM commandLogQueue : ")); Serial.print(cqWaiting); Serial.println(F(" / 10 command(s)"));
+  Serial.print(F("    • RAM pendingCmdLogs  : ")); Serial.print(cmdBufCount); Serial.println(F(" / 10 retry item(s)"));
+  for (size_t i = 0; i < cmdBufList.size(); i++) {
+    Serial.print(F("        - Retry #")); Serial.print(i + 1); Serial.print(F(": "));
+    Serial.println(cmdBufList[i]);
+  }
+  Serial.print(F("    • NVS 'off_logs' ROM  : ")); Serial.print(offCount); Serial.println(F(" / 20 buffered log(s)"));
+
+  // 4. Live FreeRTOS Tasks Snapshot
+  Serial.println(F("[4] LIVE FREERTOS OS TASKS:"));
+  UBaseType_t numTasks = uxTaskGetNumberOfTasks();
+  TaskStatus_t* pxTasks = (TaskStatus_t*)pvPortMalloc(numTasks * sizeof(TaskStatus_t));
+  if (pxTasks != NULL) {
+    numTasks = uxTaskGetSystemState(pxTasks, numTasks, NULL);
+    for (UBaseType_t i = 0; i < numTasks; i++) {
+      const char* st = "?";
+      switch (pxTasks[i].eCurrentState) {
+        case eRunning:   st = "RUNNING"; break;
+        case eReady:     st = "READY"; break;
+        case eBlocked:   st = "BLOCKED"; break;
+        case eSuspended: st = "SUSPENDED"; break;
+        case eDeleted:   st = "DELETED"; break;
+        default: break;
+      }
+      Serial.print(F("    • "));
+      Serial.print(pxTasks[i].pcTaskName);
+      Serial.print(F(" [Core "));
+      if (pxTasks[i].xCoreID == 0 || pxTasks[i].xCoreID == 1) Serial.print(pxTasks[i].xCoreID);
+      else Serial.print(F("Any"));
+      Serial.print(F(" | "));
+      Serial.print(st);
+      Serial.print(F(" | Prio "));
+      Serial.print((unsigned int)pxTasks[i].uxCurrentPriority);
+      Serial.print(F(" | MinStack "));
+      Serial.print((unsigned int)(pxTasks[i].usStackHighWaterMark * sizeof(StackType_t)));
+      Serial.println(F(" B]"));
+    }
+    vPortFree(pxTasks);
+  }
+  Serial.println(F("================================================================================"));
+  Serial.println();
+
+  summaryOut = "[PENDING-TASKS] State=" + String(getStateName(currentState)) +
+               " | SyncFlags(S/B/Flush)=" + String(triggerSyncStudents ? "1" : "0") + "/" +
+               String(triggerSyncBooks ? "1" : "0") + "/" + String(triggerFlushOfflineLogs ? "1" : "0") +
+               " | Queues(FS=" + String(fqWaiting) + ",Cmd=" + String(cqWaiting) +
+               ",CmdBuf=" + String(cmdBufCount) + ",OffROM=" + String(offCount) + ")";
+}
+
+// Inspects every individual pending offline ROM log and RAM command retry item (No LCD)
+void dumpPendingLogsDetail(String& summaryOut) {
+  UBaseType_t fqWaiting = (firestoreQueue != NULL) ? uxQueueMessagesWaiting(firestoreQueue) : 0;
+  UBaseType_t cqWaiting = (commandLogQueue != NULL) ? uxQueueMessagesWaiting(commandLogQueue) : 0;
+
+  xSemaphoreTake(nvsMutex, portMAX_DELAY);
+  uint16_t offCount = offlineLogsPrefs.getUShort("count", 0);
+  xSemaphoreGive(nvsMutex);
+
+  size_t cmdBufCount = 0;
+  std::vector<String> cmdLines;
+  if (pendingCmdMutex != NULL) xSemaphoreTake(pendingCmdMutex, portMAX_DELAY);
+  cmdBufCount = pendingCommandLogs.size();
+  for (size_t i = 0; i < pendingCommandLogs.size(); i++) {
+    if (pendingCommandLogs[i] != nullptr) {
+      cmdLines.push_back("'" + pendingCommandLogs[i]->command + "' (Doc: " + pendingCommandLogs[i]->docId + ", Status: " + pendingCommandLogs[i]->executionStatus + ")");
+    }
+  }
+  if (pendingCmdMutex != NULL) xSemaphoreGive(pendingCmdMutex);
+
+  Serial.println();
+  Serial.println(F("================================================================================"));
+  Serial.println(F("                 SHELFSENSE PENDING CLOUD & OFFLINE LOGS QUEUE                  "));
+  Serial.println(F("================================================================================"));
+  Serial.print(F("  RAM Queues: firestoreQueue="));
+  Serial.print(fqWaiting);
+  Serial.print(F("/10 | commandLogQueue="));
+  Serial.print(cqWaiting);
+  Serial.println(F("/10"));
+
+  Serial.print(F("  Buffered Retry Command Logs (pendingCommandLogs): "));
+  Serial.println(cmdBufCount);
+  for (size_t i = 0; i < cmdLines.size(); i++) {
+    Serial.print(F("    [Cmd #")); Serial.print(i + 1); Serial.print(F("] "));
+    Serial.println(cmdLines[i]);
+  }
+
+  Serial.print(F("  Persistent Offline Logs in ROM ('off_logs'): "));
+  Serial.println(offCount);
+  if (offCount == 0) {
+    Serial.println(F("    (No pending offline logs stored in NVS ROM)"));
+  } else {
+    for (uint16_t i = 0; i < offCount; i++) {
+      String key = "l_" + String(i);
+      FirestoreLogEvent offEvent;
+      xSemaphoreTake(nvsMutex, portMAX_DELAY);
+      size_t readLen = offlineLogsPrefs.getBytes(key.c_str(), &offEvent, sizeof(offEvent));
+      xSemaphoreGive(nvsMutex);
+      if (readLen == sizeof(offEvent)) {
+        const char* col = resolveLogCollection(offEvent.collectionPath, offEvent.eventType);
+        Serial.print(F("    [ROM #")); Serial.print(i + 1);
+        Serial.print(F("] Doc='")); Serial.print(offEvent.docId);
+        Serial.print(F("' | Col=")); Serial.print(col);
+        Serial.print(F(" | Event=")); Serial.print(offEvent.eventType);
+        Serial.print(F(" | Student=")); Serial.print(offEvent.studentName[0] ? offEvent.studentName : "-");
+        Serial.print(F(" | Book=")); Serial.print(offEvent.bookTitle[0] ? offEvent.bookTitle : "-");
+        Serial.print(F(" (S")); Serial.print(offEvent.shelf);
+        Serial.print(F(" R")); Serial.print(offEvent.rack);
+        Serial.print(F(") | Time=")); Serial.println(offEvent.timestamp);
+      } else {
+        Serial.print(F("    [ROM #")); Serial.print(i + 1);
+        Serial.println(F("] (Stale pre-upgrade entry; will auto-clean on next flush)"));
+      }
+    }
+  }
+  Serial.println(F("================================================================================"));
+  Serial.println();
+
+  summaryOut = "[PENDING-LOGS] OffROM=" + String(offCount) +
+               " | CmdBuf=" + String(cmdBufCount) +
+               " | FSQueue=" + String(fqWaiting) +
+               " | CmdQueue=" + String(cqWaiting);
+}
+
+// Immediately triggers Core 0 to drain offline ROM logs, command retries, and pending syncs (No LCD)
+bool triggerFlushPendingTasks(String& summaryOut) {
+  xSemaphoreTake(nvsMutex, portMAX_DELAY);
+  uint16_t offCount = offlineLogsPrefs.getUShort("count", 0);
+  xSemaphoreGive(nvsMutex);
+
+  size_t cmdBufCount = 0;
+  if (pendingCmdMutex != NULL) xSemaphoreTake(pendingCmdMutex, portMAX_DELAY);
+  cmdBufCount = pendingCommandLogs.size();
+  if (pendingCmdMutex != NULL) xSemaphoreGive(pendingCmdMutex);
+
+  triggerFlushOfflineLogs = true;
+  if (WiFi.status() == WL_CONNECTED && firebaseReadyState) {
+    systemRestMode = false;
+    triggerSyncStudents = true;
+    triggerSyncBooks = true;
+  }
+
+  Serial.println(F("---------------------------------------------------"));
+  Serial.println(F("[FLUSH]    Immediate pending tasks & offline logs flush dispatched to Core 0!"));
+  Serial.print(F("           Offline ROM logs queued : ")); Serial.println(offCount);
+  Serial.print(F("           Command retry logs      : ")); Serial.println(cmdBufCount);
+  Serial.print(F("           Network / Firebase      : "));
+  Serial.println((WiFi.status() == WL_CONNECTED && firebaseReadyState) ? F("ONLINE (Uploading now)") : F("OFFLINE/WAITING (Will upload on connect)"));
+  Serial.println(F("---------------------------------------------------"));
+
+  addDashboardLog("SYSTEM", "FLUSH", "Manual pending flush dispatched to Core 0");
+  summaryOut = "[FLUSH] Triggered Core 0 drain: OffROM=" + String(offCount) +
+               ", CmdRetry=" + String(cmdBufCount) +
+               ", Online=" + String((WiFi.status() == WL_CONNECTED && firebaseReadyState) ? "YES" : "NO");
+  return true;
+}
 // First reads ROM, then reads Firestore 'student_names'. If differences exist, updates ROM.
 bool compareAndSyncRoster(bool isBoot, bool &outDiffDetected) {
   outDiffDetected = false;
@@ -6723,10 +7012,14 @@ void setup() {
   // Initialize Task Watchdog with an extended 30-second window and disable panic reset during cryptographic operations
   esp_task_wdt_init(30, false);
 
-  // Initialize FreeRTOS Mutex for thread-safe NVS (Preferences) operations across Core 0 and Core 1
+  // Initialize FreeRTOS Mutexes for thread-safe NVS & pending command log buffer across Core 0 and Core 1
   nvsMutex = xSemaphoreCreateMutex();
   if (nvsMutex == NULL) {
     Serial.println(F("[NVS]      FATAL: Failed to create NVS mutex!"));
+  }
+  pendingCmdMutex = xSemaphoreCreateMutex();
+  if (pendingCmdMutex == NULL) {
+    Serial.println(F("[FIREBASE] WARN: Failed to create pendingCmdMutex!"));
   }
 
   // Initialize NVS Preferences for offline-first student roster, book catalog & offline log buffering
@@ -6798,8 +7091,11 @@ void setup() {
   Serial.println(F("           - 'testrfid'     : Test RC522 RFID SPI reader [NO LCD]"));
   Serial.println(F("           - 'testswitches' : Test 4 book limit switches & mappings [NO LCD]"));
   Serial.println(F("           - 'testinternet' : Test Wi-Fi, DNS, HTTPS, NTP & Firebase [NO LCD]"));
-  Serial.println(F("           System & Task Manager:"));
+  Serial.println(F("           System, Task Manager & Pending Tasks:"));
   Serial.println(F("           - 'all'          : ESP32 Task Manager (RAM, ROM, Core 0 & Core 1 tasks)"));
+  Serial.println(F("           - 'pending'      : Show all pending background tasks, sync flags & queues [NO LCD]"));
+  Serial.println(F("           - 'pendinglogs'  : Inspect pending offline ROM logs & RAM retry queues [NO LCD]"));
+  Serial.println(F("           - 'flushpending' : Immediately drain pending offline logs & cloud syncs [NO LCD]"));
   Serial.println(F("           Combined (Both):"));
   Serial.println(F("           - 'rom'     : Inspect all persistent ROM (students, books, logs & RAM)"));
   Serial.println(F("           - 'upt'     : Force immediate on-demand Firestore sync of both"));
@@ -6842,15 +7138,25 @@ void checkSerialCommands() {
         String serialOutput = "";
         String execStatus = "COMPLETED";
 
-        // 0. Help / Command Reference ('com') & System Task Manager ('all')
+        // 0. Help / Command Reference ('com') & System Task Manager / Pending Tasks
         if (normCmd == "com") {
           printAllCommandsHelp();
           actionSummary = "Listed all supported ShelfSense Serial CLI commands with descriptions (Serial & Firestore only; no LCD display).";
-          serialOutput = "[COM-LIST] Displayed full command reference for: com, testall, testled, testgreen, testred, teststrip, testbuzzer, testlcd, testserial, testrfid, testswitches, testinternet, all, rom, upt, clr, clrupt, roms, upts, clrs, clrupts, romb, uptb, clrb, clruptb, wifi, portal, clrwifi.";
+          serialOutput = "[COM-LIST] Displayed full command reference including pending/pendinglogs/flushpending.";
         } else if (normCmd == "all") {
           dumpTaskManagerAll();
           actionSummary = "Executed ESP32 Task Manager: dumped dual-core status, FreeRTOS live tasks, RAM heap/stack metrics, and ROM NVS namespaces.";
           serialOutput = "[TASK-MANAGER] ESP32 Task Manager report displayed: Core 0 cloud/storage engine & Core 1 real-time UI engine workloads, live FreeRTOS task table, RAM heap breakdown, and ROM NVS namespaces ('students', 'books', 'off_logs').";
+        } else if (normCmd == "pending" || normCmd == "pendingtasks" || normCmd == "tasks") {
+          dumpPendingTasks(serialOutput);
+          actionSummary = "Displayed all pending background tasks, sync flags, countdown timers, upload queues, offline ROM logs & FreeRTOS task states without touching LCD.";
+        } else if (normCmd == "pendinglogs" || normCmd == "offlogs" || normCmd == "queues") {
+          dumpPendingLogsDetail(serialOutput);
+          actionSummary = "Inspected all pending offline NVS logs ('off_logs') and RAM command/Firestore upload queues without touching LCD.";
+        } else if (normCmd == "flushpending" || normCmd == "flush" || normCmd == "runpending") {
+          triggerFlushPendingTasks(serialOutput);
+          actionSummary = "Immediately triggered Core 0 flush for pending offline logs, command retry buffer, and queued cloud syncs without touching LCD.";
+          execStatus = "TRIGGERED";
 
         // 1. ROM Inspection Commands
         } else if (cmd == "rom") {
@@ -7046,13 +7352,13 @@ void checkSerialCommands() {
           Serial.print(serialBuffer);
           Serial.println(F("'. Type 'com' for full descriptions. Supported commands:"));
           Serial.println(F("         Help/Tests: 'com', 'testall', 'testled', 'testgreen', 'testred', 'teststrip', 'testbuzzer', 'testlcd', 'testserial', 'testrfid', 'testswitches', 'testinternet'"));
-          Serial.println(F("         System:     'all'"));
+          Serial.println(F("         System:     'all', 'pending', 'pendinglogs', 'flushpending'"));
           Serial.println(F("         Combined:   'rom', 'upt', 'clr', 'clrupt'"));
           Serial.println(F("         Students:   'roms', 'upts', 'clrs', 'clrupts'"));
           Serial.println(F("         Books:      'romb', 'uptb', 'clrb', 'clruptb'"));
           Serial.println(F("         Wi-Fi:      'wifi', 'portal', 'clrwifi'"));
           actionSummary = "Unrecognized command received in Serial CLI.";
-          serialOutput = "[SERIAL] Unknown command: '" + serialBuffer + "'. Type 'com' for full list. Supported: com, testall, testled, testgreen, testred, teststrip, testbuzzer, testlcd, testserial, testrfid, testswitches, testinternet, all, rom, roms, romb, upt, upts, uptb, clr, clrs, clrb, clrupt, clrupts, clruptb, wifi, portal, clrwifi.";
+          serialOutput = "[SERIAL] Unknown command: '" + serialBuffer + "'. Type 'com' for full list. Supported: com, testall, testled, testgreen, testred, teststrip, testbuzzer, testlcd, testserial, testrfid, testswitches, testinternet, all, pending, pendinglogs, flushpending, rom, roms, romb, upt, upts, uptb, clr, clrs, clrb, clrupt, clrupts, clruptb, wifi, portal, clrwifi.";
           execStatus = "UNKNOWN_COMMAND";
         }
 

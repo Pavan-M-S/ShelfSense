@@ -172,6 +172,9 @@ ShelfSense provides a non-blocking interactive command-line interface directly o
 | :--- | :--- |
 | `com` | **Command Reference Help**: Lists all available Serial CLI commands and describes each command's function. Logged to Serial & Firestore (`[NO LCD]`). |
 | `all` | **ESP32 Task Manager**: Full diagnostic task manager dump showing hardware & chip architecture, Core 0 and Core 1 dual-core workload assignments, live FreeRTOS task status table (`uxTaskGetSystemState`), RAM internal memory utilization (heap, watermark, max block), and persistent ROM data (`students`, `books`, `off_logs`). Logged to Serial & Firestore (`[NO LCD]`). |
+| `pending` *(or `pendingtasks`, `tasks`)* | **Pending Background Tasks & Timers**: Displays active session timers, next `20s` auto-sync countdown, pending cloud sync flags, RAM queues (`firestoreQueue`, `commandLogQueue`, `pendingCommandLogs`), offline ROM buffer count, portal grace status, and live FreeRTOS OS task states (`[NO LCD]`). |
+| `pendinglogs` *(or `offlogs`, `queues`)* | **Inspect Pending Upload Logs**: Itemizes every pending entry waiting in NVS `"off_logs"` (target subcollection, `docId`, `eventType`, student, book, shelf/rack) and buffered command retry logs (`[NO LCD]`). |
+| `flushpending` *(or `flush`, `runpending`)* | **Flush Pending Queues Now**: Immediately signals Core 0 to drain offline ROM logs, buffered command logs, and pending student/book cloud syncs (`[NO LCD]`). |
 
 ### 0b. Hardware & Connectivity Test Commands
 Only LED, strip, and buzzer commands show test status on the 16x2 LCD (`[LCD ON]`); all internal/sensor/network tests stay strictly on Serial + Firestore `commands-log` (`[NO LCD]`):
