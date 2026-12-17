@@ -127,11 +127,11 @@ stateDiagram-v2
 
     BookFound --> ReturnVerify: Beep + Green LED | Resolve Switch(es) from NVS + shelf_mapping.h
 
-    state "Return Placement Verification (20s Window)" as ReturnVerify {
+    state "Return Placement Verification (18s Window)" as ReturnVerify {
         [*] --> HighlightZone: Light Target WS2812B Zone Green
-        HighlightZone --> WaitSwitch: Show "Shelf:X Rack:Y" + "Place Book (XXs)"
+        HighlightZone --> WaitSwitch: Show "Plz Put Book In / Given Place XXs" & "Shelf:X Rack:Y"
         WaitSwitch --> ReturnSuccess: Target Switch goes ACTIVE (LOW)
-        WaitSwitch --> ReturnFailed: 20s Timeout (Switch still EMPTY)
+        WaitSwitch --> ReturnFailed: 18s Timeout (Switch still EMPTY)
     }
 
     ReturnSuccess --> PostRoundTrigger: LCD "Book Returned! / Successful!" + Green Buzz -> Log successful
@@ -152,11 +152,11 @@ stateDiagram-v2
   - Triggers an instant on-device denial sequence (`"Card Suspended / Contact Admin"`, 2 warning beeps + Red LED) without issuing book access.
 - **Categorized Cloud Audit Logging (`library_logs/records/{anonymous,successful,unsuccessful}`)**:
   - Verified physical book returns (`BOOK_RETURNED`, or `BOOK_PROCESSED` on racks without wired switches) write to `library_logs/records/successful`.
-  - Scans where the student scanned both cards but never placed the book within the 20s window (`BOOK_NOT_RETURNED`) write to `library_logs/records/unsuccessful`.
+  - Scans where the student scanned both cards but never placed the book within the 18s window (`BOOK_NOT_RETURNED`) write to `library_logs/records/unsuccessful`.
   - Wrong-order scans (`WRONG_TAG_ORDER`), unrecognized tags (`SECURITY_ALERT`), suspended credentials (`CARD_SUSPENDED`/`BOOK_SUSPENDED`), and inactivity timeouts (`SESSION_TIMEOUT`) write to `library_logs/records/anonymous`.
-- **Non-Blocking Return & Session Timers (`18s` Scan / `20s` Placement)**:
+- **Non-Blocking Return & Session Timers (`18s` Scan / `18s` Placement)**:
   - Inactivity during book scanning (`SESSION_TIMEOUT_MS = 18000`) triggers an alert, logs to `anonymous`, and resets to standby; wrong-card retries renew `+18s`.
-  - After scanning a valid book (`BOOK_PLACEMENT_TIMEOUT_MS = 20000`), ShelfSense checks NVS + `shelf_mapping.h` to resolve the mapped limit switch(es) for that book's `(shelf, rack)`, scrolls the title non-blockingly while showing `Shelf:X  Rack:Y` and `Place Book (XXs)`, confirms `"Book Returned! / Successful!"` the instant the switch goes `LOW`, or triggers a Red warning `"Warning: Book / Not Returned!"` if `20s` elapse without placement.
+  - After scanning a valid book (`BOOK_PLACEMENT_TIMEOUT_MS = 18000`), ShelfSense checks NVS + `shelf_mapping.h` to resolve the mapped limit switch(es) for that book's `(shelf, rack)`, scrolls the title non-blockingly while cycling `"Plz Put Book In / Given Place XXs"` and `"Shelf:X  Rack:Y / Put Book (XXs)"`, confirms `"Book Returned! / Successful!"` the instant the switch goes `LOW`, or triggers a Red warning `"Warning: Book / Not Returned!"` if `18s` elapse without placement.
 
 ---
 
@@ -398,9 +398,9 @@ Each micro limit switch monitors physical book presence for a slot (`COM -> GND`
 | **Student Authenticated** | `Hi <Student Name>` (scrolling)<br>`Tap Book Tag...` | 1 short beep (100ms) | Green LED pulse | Dynamic scroll + 2.5s |
 | **Card Suspended** | `Card Suspended`<br>`Contact Admin` | 2 warning beeps (150ms) | Red LED flashes | 2.5s pause before reset |
 | **REST Mode / Empty ROM** | `ROM Empty`<br>`System Rest Mode` | 2 warning beeps (150ms) | Red LED flashes | 3.0s pause before reset |
-| **Book Tag Identified** | Book Title (scrolling once), then `Shelf:X  Rack:Y` / `Place Book (XXs)` | 1 confirmation beep (150ms) | Green LED ON + Target WS2812B Shelf Zone lit Green | Up to 20s (`BOOK_PLACEMENT_TIMEOUT_MS`) live switch verification |
+| **Book Tag Identified** | Title (non-blocking scroll), then `"Plz Put Book In / Given Place XXs"` <-> `"Shelf:X  Rack:Y / Put Book (XXs)"` | 1 confirmation beep (150ms) | Green LED ON + Target WS2812B Shelf Zone lit Green | Up to 18s (`BOOK_PLACEMENT_TIMEOUT_MS`) live switch verification |
 | **Book Kept (Switch Active)** | `Book Returned!`<br>`  Successful!` | 2 confirmation beeps (120ms) | Bright Green Zone + Green LED ON | Immediate detection -> 2.5s hold + Log `successful` |
-| **Book Not Kept (20s Timeout)** | `Warning: Book`<br>`Not Returned!` | 3 warning beeps (200ms) | Target Zone Red + Red LED | Triggered at 20s -> 3.0s hold + Log `unsuccessful` |
+| **Book Not Kept (18s Timeout)** | `Warning: Book`<br>`Not Returned!` | 3 warning beeps (200ms) | Target Zone Red + Red LED | Triggered at 18s -> 3.0s hold + Log `unsuccessful` |
 | **Book Scan -> Wrong Student ID** | `Please Tap Book`<br>`Tag (Not Stu ID)` | 2 warning pulses (180ms ON / 120ms OFF) | Red LED flashes synchronously | 2.5s hold + Log `anonymous` (renews `+18s`) |
 | **Student Scan -> Wrong Book Tag** | `Tap Student Tag`<br>`First! (NotBook)` | 2 warning pulses (180ms ON / 120ms OFF) | Red LED flashes synchronously | 2.5s hold + Log `anonymous` |
 | **Emergency Alarm** | `Unrecognized ID`<br>`Access Denied!` / `Unknown Book Tag` | Rapid 10-pulse siren (100ms ON / 100ms OFF) | Red LED rapid strobe | 2.0s alarm + 1.2s read time + Log `anonymous` |
@@ -433,7 +433,7 @@ ShelfSense synchronizes with Google Cloud Firestore (`FIREBASE_PROJECT_ID: "shel
 3. **`library_logs` Subcollections (`library_logs/records/{anonymous,successful,unsuccessful}`)**:
    - Parent container document `library_logs/records` is verified automatically on Core 0, hosting 3 subcollections:
      - **`library_logs/records/successful`**: Verified physical book returns (`BOOK_RETURNED`, or `BOOK_PROCESSED` on racks without wired switches).
-     - **`library_logs/records/unsuccessful`**: Placement timeouts where student + book were scanned but no book was placed on the target switch within 20s (`BOOK_NOT_RETURNED`).
+     - **`library_logs/records/unsuccessful`**: Placement timeouts where student + book were scanned but no book was placed on the target switch within 18s (`BOOK_NOT_RETURNED`).
      - **`library_logs/records/anonymous`**: Wrong-order scans (`WRONG_TAG_ORDER`), unrecognized tags (`SECURITY_ALERT`), suspended card/book scans (`CARD_SUSPENDED`, `BOOK_SUSPENDED`), and 18s inactivity timeouts (`SESSION_TIMEOUT`).
    - **Document ID**: Generated timestamp (`YYYY-MM-DD_HHMMSS`), automatically suffixed `_1`, `_2`, ... when multiple events occur within the same second to avoid Firestore HTTP `409` document collisions.
    - **Fields**:
@@ -628,7 +628,7 @@ ShelfSense outputs categorized, human-readable serial logs for complete runtime 
 - **Testing Checklist (Serial Monitor @ 115200)**:
   1. Watch for `[ROM-SYNC]` countdown milestones (`18, 15, 13, 8, 5, 4, 3, 2, 1`s) during idle `20s` Firestore sync cycles.
   2. Test wrong-tag prompts on the 16x2 I2C LCD (`"Tap Student Tag / First! (NotBook)"` and `"Please Tap Book / Tag (Not Stu ID)"`) and verify `library_logs/records/anonymous`.
-  3. Test verified return placement (`"Book Returned! / Successful!"` → `library_logs/records/successful`) vs 20s timeout (`"Warning: Book / Not Returned!"` → `library_logs/records/unsuccessful`).
+  3. Test verified return placement (`"Book Returned! / Successful!"` → `library_logs/records/successful`) vs 18s timeout (`"Warning: Book / Not Returned!"` → `library_logs/records/unsuccessful`).
   4. Exercise `pending`, `pendinglogs`, `flushpending`, and `logsync` (`[NO LCD]`, synced to `commands-log`).
 
 ---
