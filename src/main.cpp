@@ -364,18 +364,24 @@ portMUX_TYPE limitSwMux = portMUX_INITIALIZER_UNLOCKED;
 
 // Structure modeling a Firestore log event for background asynchronous queueing
 struct FirestoreLogEvent {
-  char docId[32];          // Formatted Document ID without spaces or colons: "YYYY-MM-DD_HHMMSS"
-  char collectionPath[44]; // Target Firestore subcollection (anonymous / successful / unsuccessful)
-  char eventType[24];      // BOOK_RETURNED, BOOK_NOT_RETURNED, BOOK_PROCESSED, WRONG_TAG_ORDER, SECURITY_ALERT, SESSION_TIMEOUT
-  char studentName[128];   // Authenticated student name (supports full names up to 127 chars)
-  char studentUID[32];     // Authenticated student UID
-  char loginTime[25];      // Login timestamp "YYYY-MM-DD HH:MM:SS"
-  char bookTitle[128];     // Scanned book title (supports long titles up to 127 chars)
-  char bookUID[32];        // Scanned book UID (or empty)
-  uint8_t shelf;           // Physical shelf location
-  uint8_t rack;            // Physical rack location
-  char timestamp[25];      // Processed timestamp "YYYY-MM-DD HH:MM:SS"
-  char statusNote[160];    // Diagnostic status note
+  char docId[32];             // Formatted Document ID without spaces or colons: "YYYY-MM-DD_HHMMSS"
+  char collectionPath[44];    // Target Firestore subcollection (anonymous / successful / unsuccessful)
+  char eventType[28];         // STUDENT_SCAN_SUCCESS, BOOK_RETURNED, BOOK_NOT_RETURNED, BOOK_PROCESSED, WRONG_TAG_ORDER, SECURITY_ALERT, SESSION_TIMEOUT
+  char category[16];          // "successful", "unsuccessful", or "anonymous"
+  char action[64];            // Human-readable summary of what occurred (e.g. "Student Scan Successful")
+  char studentName[128];      // Authenticated student name (supports full names up to 127 chars)
+  char studentUID[32];        // Authenticated student UID
+  char studentScanStatus[24]; // "SUCCESS", "SUSPENDED", "UNRECOGNIZED", "WRONG_ORDER", "N/A"
+  char loginTime[25];         // Login timestamp "YYYY-MM-DD HH:MM:SS"
+  char bookTitle[128];        // Scanned book title (supports long titles up to 127 chars)
+  char bookUID[32];           // Scanned book UID (or empty)
+  char bookScanStatus[24];    // "SUCCESS", "WAITING", "SUSPENDED", "UNRECOGNIZED", "WRONG_ORDER", "TIMEOUT", "N/A"
+  uint8_t shelf;              // Physical shelf location
+  uint8_t rack;               // Physical rack location
+  char returnStatus[32];      // "RETURNED_SWITCH_ACTIVE", "NOT_RETURNED_TIMEOUT", "GUIDANCE_ONLY_NO_SWITCH", "WAITING_BOOK_SCAN", "FAILED"
+  char switchInfo[64];        // Mapped/triggered switch info (e.g. "SW#1 (GPIO32 S1R1#1) -> PRESENT")
+  char timestamp[25];         // Processed timestamp "YYYY-MM-DD HH:MM:SS"
+  char statusNote[192];       // Detailed diagnostic explanation
 };
 
 // Structure modeling a Command Log event for background Firestore synchronization
@@ -560,7 +566,9 @@ const char* resolveLogCollection(const char* explicitCol, const char* eventType)
     return explicitCol;
   }
   if (eventType != nullptr) {
-    if (strcmp(eventType, "BOOK_RETURNED") == 0 || strcmp(eventType, "BOOK_PROCESSED") == 0) {
+    if (strcmp(eventType, "STUDENT_SCAN_SUCCESS") == 0 ||
+        strcmp(eventType, "BOOK_RETURNED") == 0 ||
+        strcmp(eventType, "BOOK_PROCESSED") == 0) {
       return FIRESTORE_COL_SUCCESSFUL;
     }
     if (strcmp(eventType, "BOOK_NOT_RETURNED") == 0) {
@@ -568,6 +576,35 @@ const char* resolveLogCollection(const char* explicitCol, const char* eventType)
     }
   }
   return FIRESTORE_COL_ANONYMOUS;
+}
+
+// Extracts short collection category name ("successful" / "unsuccessful" / "anonymous")
+const char* getCategoryFromCollectionPath(const char* collectionPath) {
+  if (collectionPath != nullptr) {
+    if (strstr(collectionPath, "/unsuccessful") != nullptr) return "unsuccessful";
+    if (strstr(collectionPath, "/successful") != nullptr) return "successful";
+  }
+  return "anonymous";
+}
+
+// Shared builder populating Firestore JSON document fields for both online uploads and offline ROM flushes
+void buildFirestoreLogPayload(const FirestoreLogEvent& ev, FirebaseJson& content) {
+  content.set("fields/eventType/stringValue", ev.eventType);
+  content.set("fields/category/stringValue", ev.category[0] ? ev.category : getCategoryFromCollectionPath(ev.collectionPath));
+  content.set("fields/action/stringValue", ev.action[0] ? ev.action : ev.eventType);
+  content.set("fields/studentName/stringValue", ev.studentName);
+  content.set("fields/studentUID/stringValue", ev.studentUID);
+  content.set("fields/studentScanStatus/stringValue", ev.studentScanStatus[0] ? ev.studentScanStatus : "N/A");
+  content.set("fields/loginTime/stringValue", ev.loginTime);
+  content.set("fields/bookTitle/stringValue", ev.bookTitle);
+  content.set("fields/bookUID/stringValue", ev.bookUID);
+  content.set("fields/bookScanStatus/stringValue", ev.bookScanStatus[0] ? ev.bookScanStatus : "N/A");
+  content.set("fields/shelf/integerValue", String(ev.shelf));
+  content.set("fields/rack/integerValue", String(ev.rack));
+  content.set("fields/returnStatus/stringValue", ev.returnStatus[0] ? ev.returnStatus : "N/A");
+  content.set("fields/switchInfo/stringValue", ev.switchInfo[0] ? ev.switchInfo : "None");
+  content.set("fields/timestamp/stringValue", ev.timestamp);
+  content.set("fields/statusNote/stringValue", ev.statusNote);
 }
 
 // Ensures parent document 'library_logs/records' exists cleanly in Firestore Console (Core 0 only)
@@ -604,7 +641,12 @@ void queueFirestoreLog(const char* eventType,
                        uint8_t shelf,
                        uint8_t rack,
                        const char* statusNote,
-                       const char* targetCollection = nullptr) {
+                       const char* targetCollection = nullptr,
+                       const char* action = nullptr,
+                       const char* studentScanStatus = nullptr,
+                       const char* bookScanStatus = nullptr,
+                       const char* returnStatus = nullptr,
+                       const char* switchInfo = nullptr) {
   if (firestoreQueue == NULL) {
     Serial.println(F("[FIREBASE] ERROR: Firestore background queue not initialized!"));
     return;
@@ -631,16 +673,22 @@ void queueFirestoreLog(const char* eventType,
   }
 
   const char* resolvedCol = resolveLogCollection(targetCollection, eventType);
-  strncpy(logEvent.collectionPath, resolvedCol, sizeof(logEvent.collectionPath) - 1);
-  strncpy(logEvent.eventType,   eventType   ? eventType   : "", sizeof(logEvent.eventType)   - 1);
-  strncpy(logEvent.studentName, studentName ? studentName : "", sizeof(logEvent.studentName) - 1);
-  strncpy(logEvent.studentUID,  studentUID  ? studentUID  : "", sizeof(logEvent.studentUID)  - 1);
-  strncpy(logEvent.loginTime,   loginTime   ? loginTime   : "", sizeof(logEvent.loginTime)   - 1);
-  strncpy(logEvent.bookTitle,   bookTitle   ? bookTitle   : "", sizeof(logEvent.bookTitle)   - 1);
-  strncpy(logEvent.bookUID,     bookUID     ? bookUID     : "", sizeof(logEvent.bookUID)     - 1);
+  strncpy(logEvent.collectionPath,    resolvedCol, sizeof(logEvent.collectionPath) - 1);
+  strncpy(logEvent.category,          getCategoryFromCollectionPath(resolvedCol), sizeof(logEvent.category) - 1);
+  strncpy(logEvent.eventType,         eventType         ? eventType         : "", sizeof(logEvent.eventType) - 1);
+  strncpy(logEvent.action,            action            ? action            : (eventType ? eventType : ""), sizeof(logEvent.action) - 1);
+  strncpy(logEvent.studentName,       studentName       ? studentName       : "", sizeof(logEvent.studentName) - 1);
+  strncpy(logEvent.studentUID,        studentUID        ? studentUID        : "", sizeof(logEvent.studentUID) - 1);
+  strncpy(logEvent.studentScanStatus, studentScanStatus ? studentScanStatus : "N/A", sizeof(logEvent.studentScanStatus) - 1);
+  strncpy(logEvent.loginTime,         loginTime         ? loginTime         : "", sizeof(logEvent.loginTime) - 1);
+  strncpy(logEvent.bookTitle,         bookTitle         ? bookTitle         : "", sizeof(logEvent.bookTitle) - 1);
+  strncpy(logEvent.bookUID,           bookUID           ? bookUID           : "", sizeof(logEvent.bookUID) - 1);
+  strncpy(logEvent.bookScanStatus,    bookScanStatus    ? bookScanStatus    : "N/A", sizeof(logEvent.bookScanStatus) - 1);
   logEvent.shelf = shelf;
   logEvent.rack  = rack;
-  strncpy(logEvent.statusNote,  statusNote  ? statusNote  : "", sizeof(logEvent.statusNote)  - 1);
+  strncpy(logEvent.returnStatus,      returnStatus      ? returnStatus      : "N/A", sizeof(logEvent.returnStatus) - 1);
+  strncpy(logEvent.switchInfo,        switchInfo        ? switchInfo        : "None", sizeof(logEvent.switchInfo) - 1);
+  strncpy(logEvent.statusNote,        statusNote        ? statusNote        : "", sizeof(logEvent.statusNote) - 1);
 
   Serial.print(F("[FIREBASE] Dispatching '"));
   Serial.print(logEvent.eventType);
@@ -656,7 +704,7 @@ void queueFirestoreLog(const char* eventType,
   }
 
   char dashMsg[128];
-  snprintf(dashMsg, sizeof(dashMsg), "%.19s | Student:%.44s | Book:%.44s",
+  snprintf(dashMsg, sizeof(dashMsg), "%.24s | Student:%.40s | Book:%.40s",
            logEvent.eventType,
            logEvent.studentName[0] ? logEvent.studentName : "-",
            logEvent.bookTitle[0] ? logEvent.bookTitle : "-");
@@ -858,16 +906,7 @@ void flushOfflineLogsFromROM() {
     }
 
     FirebaseJson content;
-    content.set("fields/eventType/stringValue", offEvent.eventType);
-    content.set("fields/studentName/stringValue", offEvent.studentName);
-    content.set("fields/studentUID/stringValue", offEvent.studentUID);
-    content.set("fields/loginTime/stringValue", offEvent.loginTime);
-    content.set("fields/bookTitle/stringValue", offEvent.bookTitle);
-    content.set("fields/bookUID/stringValue", offEvent.bookUID);
-    content.set("fields/shelf/integerValue", String(offEvent.shelf));
-    content.set("fields/rack/integerValue", String(offEvent.rack));
-    content.set("fields/timestamp/stringValue", offEvent.timestamp);
-    content.set("fields/statusNote/stringValue", offEvent.statusNote);
+    buildFirestoreLogPayload(offEvent, content);
 
     const char* offTargetCol = resolveLogCollection(offEvent.collectionPath, offEvent.eventType);
     ensureLibraryLogsParentDoc();
@@ -1225,18 +1264,9 @@ void firestoreSyncTask(void* pvParameters) {
 
       bool sent = false;
       if (WiFi.status() == WL_CONNECTED && Firebase.ready()) {
-        // Construct Firestore Document JSON according to required schema
+        // Construct Firestore Document JSON using shared schema builder
         FirebaseJson content;
-        content.set("fields/eventType/stringValue", event.eventType);
-        content.set("fields/studentName/stringValue", event.studentName);
-        content.set("fields/studentUID/stringValue", event.studentUID);
-        content.set("fields/loginTime/stringValue", event.loginTime);
-        content.set("fields/bookTitle/stringValue", event.bookTitle);
-        content.set("fields/bookUID/stringValue", event.bookUID);
-        content.set("fields/shelf/integerValue", String(event.shelf));
-        content.set("fields/rack/integerValue", String(event.rack));
-        content.set("fields/timestamp/stringValue", event.timestamp);
-        content.set("fields/statusNote/stringValue", event.statusNote);
+        buildFirestoreLogPayload(event, content);
 
         const char* onlineTargetCol = resolveLogCollection(event.collectionPath, event.eventType);
         ensureLibraryLogsParentDoc();
@@ -6318,8 +6348,26 @@ void handleStudentScan(const char* uid) {
     Serial.print(F(") at "));
     Serial.println(activeLoginTime);
 
-    // Note: Do not sync to Firestore on student login alone.
-    // Cloud sync occurs only when book scan succeeds (BOOK_PROCESSED) or if session times out (SESSION_TIMEOUT).
+    // Audit student scan success immediately to Firestore 'library_logs/records/successful'
+    char stuScanNote[192];
+    snprintf(stuScanNote, sizeof(stuScanNote),
+             "Student scan successful for \"%.64s\" (UID: %.24s); awaiting book tag scan",
+             activeStudentName, activeStudentUID);
+    queueFirestoreLog("STUDENT_SCAN_SUCCESS",
+                      activeStudentName,
+                      activeStudentUID,
+                      activeLoginTime,
+                      "",
+                      "",
+                      0,
+                      0,
+                      stuScanNote,
+                      FIRESTORE_COL_SUCCESSFUL,
+                      "Student Scan Successful",
+                      "SUCCESS",
+                      "WAITING",
+                      "WAITING_BOOK_SCAN",
+                      "None");
 
     // Transition state
     logStateTransition(WAITING_FOR_STUDENT, WAITING_FOR_BOOK);
@@ -6349,9 +6397,10 @@ void handleStudentScan(const char* uid) {
     Serial.print(uid);
     Serial.println(F("]"));
 
-    char suspReason[160];
-    snprintf(suspReason, sizeof(suspReason), "Suspended student card tapped (UID: %s)", uid);
-    queueFirestoreLog("CARD_SUSPENDED", verifiedName, uid, "", "", "", 0, 0, suspReason, FIRESTORE_COL_ANONYMOUS);
+    char suspReason[192];
+    snprintf(suspReason, sizeof(suspReason), "Suspended student card scanned at Step 1 (UID: %s)", uid);
+    queueFirestoreLog("CARD_SUSPENDED", verifiedName, uid, "", "", "", 0, 0, suspReason,
+                      FIRESTORE_COL_ANONYMOUS, "Suspended Student Card", "SUSPENDED", "N/A", "FAILED", "None");
 
     showError(" Card Suspended ", " Contact Admin  ", "Suspended student card scanned at Step 1");
     resetSystem(false);
@@ -6366,10 +6415,11 @@ void handleStudentScan(const char* uid) {
     Serial.print(scannedBook.title);
     Serial.println(F("\") scanned at Step 1 instead of Student ID!"));
 
-    char wrongReason[160];
-    snprintf(wrongReason, sizeof(wrongReason), "Book tag tapped before Student ID at Step 1 (Book UID: %s)", uid);
+    char wrongReason[192];
+    snprintf(wrongReason, sizeof(wrongReason), "Book tag \"%s\" tapped at Step 1 before Student ID (Book UID: %s)", scannedBook.title, uid);
     queueFirestoreLog("WRONG_TAG_ORDER", "ANONYMOUS", "", "", scannedBook.title, uid,
-                      scannedBook.shelf, scannedBook.rack, wrongReason, FIRESTORE_COL_ANONYMOUS);
+                      scannedBook.shelf, scannedBook.rack, wrongReason,
+                      FIRESTORE_COL_ANONYMOUS, "Book Tag Scanned Before Student ID", "WRONG_ORDER", "SCANNED_EARLY", "FAILED", "None");
 
     // Red LED + error buzz + re-asserted 2-line prompt so LCD clearly shows instruction
     showError("Tap Student Tag ", "First! (NotBook)", "Book tag scanned before student ID authentication");
@@ -6382,11 +6432,12 @@ void handleStudentScan(const char* uid) {
   // 4. Unrecognized tag scanned -> Emergency alarm & SECURITY_ALERT ('anonymous' collection)
   Serial.print(F("[ERROR]    Unrecognized tag UID: "));
   Serial.println(uid);
-  char reason[160];
+  char reason[192];
   snprintf(reason, sizeof(reason), "Unrecognized card scanned at Step 1 (UID: %s)", uid);
 
   // Silent Background Cloud Sync: Dispatch SECURITY_ALERT document to Firestore 'anonymous'
-  queueFirestoreLog("SECURITY_ALERT", "UNKNOWN", uid, "", "", "", 0, 0, reason, FIRESTORE_COL_ANONYMOUS);
+  queueFirestoreLog("SECURITY_ALERT", "UNKNOWN", uid, "", "", "", 0, 0, reason,
+                    FIRESTORE_COL_ANONYMOUS, "Unrecognized Card at Student Step", "UNRECOGNIZED", "N/A", "FAILED", "None");
 
   // Emergency Alarm: 10 rapid pulses of Red LED + Buzzer across 2 seconds
   showEmergencyAlarm("Unrecognized ID ", " Access Denied! ", reason);
@@ -6660,9 +6711,9 @@ void handleBookScan(const char* uid) {
 
     if (!hasTargetSwitches) {
       // No wired switch on this shelf/rack -> complete guidance cleanly to 'successful' after 18s
-      char note[160];
-      snprintf(note, sizeof(note), "Book guided to Shelf %u, Rack %u (no switch configured for this rack)",
-               foundBook.shelf, foundBook.rack);
+      char note[192];
+      snprintf(note, sizeof(note), "Student & book scan successful; guided \"%.64s\" to Shelf %u, Rack %u (no switch configured)",
+               foundBook.title, (unsigned int)foundBook.shelf, (unsigned int)foundBook.rack);
       queueFirestoreLog("BOOK_PROCESSED",
                         activeStudentName,
                         activeStudentUID,
@@ -6672,7 +6723,12 @@ void handleBookScan(const char* uid) {
                         foundBook.shelf,
                         foundBook.rack,
                         note,
-                        FIRESTORE_COL_SUCCESSFUL);
+                        FIRESTORE_COL_SUCCESSFUL,
+                        "Book Scan & Guidance Successful",
+                        "SUCCESS",
+                        "SUCCESS",
+                        "GUIDANCE_ONLY_NO_SWITCH",
+                        "No switch configured for rack");
       clearLedStrip();
       digitalWrite(GREEN_LED_PIN, LOW);
       triggerPostRoundSync = true;
@@ -6695,10 +6751,17 @@ void handleBookScan(const char* uid) {
       Serial.print(limitSwitches[placedSwitchIdx].slot);
       Serial.println(F(")"));
 
-      char okNote[160];
-      snprintf(okNote, sizeof(okNote), "Book returned & verified placed on Shelf %u, Rack %u (SW#%u Slot %u PRESENT)",
-               foundBook.shelf, foundBook.rack,
+      char okNote[192];
+      snprintf(okNote, sizeof(okNote), "Student scan + Book scan + Return successful: \"%.56s\" placed at Shelf %u, Rack %u (SW#%u Slot %u PRESENT)",
+               foundBook.title, (unsigned int)foundBook.shelf, (unsigned int)foundBook.rack,
                (unsigned int)limitSwitches[placedSwitchIdx].id,
+               (unsigned int)limitSwitches[placedSwitchIdx].slot);
+      char okSwInfo[64];
+      snprintf(okSwInfo, sizeof(okSwInfo), "SW#%u (GPIO%u S%uR%u#%u) -> PRESENT",
+               (unsigned int)limitSwitches[placedSwitchIdx].id,
+               (unsigned int)limitSwitches[placedSwitchIdx].pin,
+               (unsigned int)limitSwitches[placedSwitchIdx].shelf,
+               (unsigned int)limitSwitches[placedSwitchIdx].rack,
                (unsigned int)limitSwitches[placedSwitchIdx].slot);
 
       // Dispatch immediately to Firestore 'library_logs/records/successful'
@@ -6711,7 +6774,12 @@ void handleBookScan(const char* uid) {
                         foundBook.shelf,
                         foundBook.rack,
                         okNote,
-                        FIRESTORE_COL_SUCCESSFUL);
+                        FIRESTORE_COL_SUCCESSFUL,
+                        "Book Scan & Return Successful",
+                        "SUCCESS",
+                        "SUCCESS",
+                        "RETURNED_SWITCH_ACTIVE",
+                        okSwInfo);
 
       highlightShelfZone(targetZoneIndex, stripColor(0, 255, 0), true);
       showMessage("Book Returned!  ", "  Successful!   ");
@@ -6749,12 +6817,19 @@ void handleBookScan(const char* uid) {
       Serial.print(BOOK_PLACEMENT_TIMEOUT_MS / 1000);
       Serial.println(F("s!"));
 
-      char failNote[160];
+      char failNote[192];
       snprintf(failNote, sizeof(failNote),
-               "Scanned student+book but book NOT placed on Shelf %u, Rack %u within %us (SW#%u stayed EMPTY)",
-               foundBook.shelf, foundBook.rack,
+               "Student scan + Book scan succeeded, but \"%.48s\" NOT kept on Shelf %u, Rack %u within %us (SW#%u stayed EMPTY)",
+               foundBook.title, (unsigned int)foundBook.shelf, (unsigned int)foundBook.rack,
                (unsigned int)(BOOK_PLACEMENT_TIMEOUT_MS / 1000),
                (unsigned int)limitSwitches[targetSwIndices[0]].id);
+      char failSwInfo[64];
+      snprintf(failSwInfo, sizeof(failSwInfo), "SW#%u (GPIO%u S%uR%u#%u) -> EMPTY (18s Timeout)",
+               (unsigned int)limitSwitches[targetSwIndices[0]].id,
+               (unsigned int)limitSwitches[targetSwIndices[0]].pin,
+               (unsigned int)limitSwitches[targetSwIndices[0]].shelf,
+               (unsigned int)limitSwitches[targetSwIndices[0]].rack,
+               (unsigned int)limitSwitches[targetSwIndices[0]].slot);
 
       // Dispatch immediately to Firestore 'library_logs/records/unsuccessful'
       queueFirestoreLog("BOOK_NOT_RETURNED",
@@ -6766,7 +6841,12 @@ void handleBookScan(const char* uid) {
                         foundBook.shelf,
                         foundBook.rack,
                         failNote,
-                        FIRESTORE_COL_UNSUCCESSFUL);
+                        FIRESTORE_COL_UNSUCCESSFUL,
+                        "Book Scanned But Not Returned",
+                        "SUCCESS",
+                        "SUCCESS",
+                        "NOT_RETURNED_TIMEOUT",
+                        failSwInfo);
       addDashboardLog("ERROR", "NOT_RETURNED", failNote);
 
       digitalWrite(GREEN_LED_PIN, LOW);
@@ -6809,10 +6889,11 @@ void handleBookScan(const char* uid) {
     Serial.print(uid);
     Serial.println(F("]"));
 
-    char suspBookReason[160];
-    snprintf(suspBookReason, sizeof(suspBookReason), "Suspended/unavailable book tag scanned at Step 2 (UID: %s)", uid);
+    char suspBookReason[192];
+    snprintf(suspBookReason, sizeof(suspBookReason), "Student \"%.48s\" scanned unavailable/suspended book \"%.48s\" (UID: %.24s)", activeStudentName, foundBook.title, uid);
     queueFirestoreLog("BOOK_SUSPENDED", activeStudentName, activeStudentUID, activeLoginTime,
-                      foundBook.title, uid, foundBook.shelf, foundBook.rack, suspBookReason, FIRESTORE_COL_ANONYMOUS);
+                      foundBook.title, uid, foundBook.shelf, foundBook.rack, suspBookReason,
+                      FIRESTORE_COL_ANONYMOUS, "Unavailable / Suspended Book Tag", "SUCCESS", "SUSPENDED", "FAILED", "None");
 
     showError("Book Unavailable", " Contact Admin  ", "Suspended book tag scanned at Step 2");
 
@@ -6833,10 +6914,11 @@ void handleBookScan(const char* uid) {
     Serial.print(checkName);
     Serial.println(F("\") scanned again instead of a book! Prompting for book tag..."));
 
-    char wrongBookReason[160];
-    snprintf(wrongBookReason, sizeof(wrongBookReason), "Student ID (%s) tapped during Step 2 instead of book tag", uid);
+    char wrongBookReason[192];
+    snprintf(wrongBookReason, sizeof(wrongBookReason), "Student ID \"%s\" (%s) tapped during Step 2 instead of book tag", checkName, uid);
     queueFirestoreLog("WRONG_TAG_ORDER", checkName, uid, activeLoginTime, "", "", 0, 0,
-                      wrongBookReason, FIRESTORE_COL_ANONYMOUS);
+                      wrongBookReason, FIRESTORE_COL_ANONYMOUS,
+                      "Student ID Tapped Instead of Book Tag", "SUCCESS", "WRONG_ORDER", "FAILED", "None");
 
     showError("Please Tap Book ", "Tag (Not Stu ID)", "Student ID card tapped during book scan step");
 
@@ -6854,12 +6936,13 @@ void handleBookScan(const char* uid) {
   Serial.print(F("[ERROR]    Unrecognized tag UID: "));
   Serial.print(uid);
   Serial.println(F(" during book lookup step!"));
-  char reason[160];
-  snprintf(reason, sizeof(reason), "Unregistered tag scanned at Step 2 (UID: %s)", uid);
+  char reason[192];
+  snprintf(reason, sizeof(reason), "Student \"%s\" scanned unrecognized tag UID %s at Step 2", activeStudentName, uid);
 
   // Silent Background Cloud Sync: Dispatch SECURITY_ALERT document to Firestore 'anonymous'
   queueFirestoreLog("SECURITY_ALERT", activeStudentName, activeStudentUID, activeLoginTime,
-                    "UNKNOWN", uid, 0, 0, reason, FIRESTORE_COL_ANONYMOUS);
+                    "UNKNOWN", uid, 0, 0, reason, FIRESTORE_COL_ANONYMOUS,
+                    "Unrecognized Tag at Book Step", "SUCCESS", "UNRECOGNIZED", "FAILED", "None");
 
   // Emergency Alarm: 10 rapid pulses of Red LED + Buzzer across 2 seconds
   showEmergencyAlarm("Unrecognized ID ", "Unknown Book Tag", reason);
@@ -7505,10 +7588,12 @@ void loop() {
       Serial.println(F(" seconds."));
 
       // Silent Background Cloud Sync: Dispatch SESSION_TIMEOUT document to Firestore 'anonymous'
-      char timeoutReason[64];
-      snprintf(timeoutReason, sizeof(timeoutReason), "Session expired after %u seconds of inactivity", (unsigned int)(SESSION_TIMEOUT_MS / 1000));
+      char timeoutReason[192];
+      snprintf(timeoutReason, sizeof(timeoutReason), "Student \"%.64s\" (%.24s) did not scan a book within %us",
+               activeStudentName, activeStudentUID, (unsigned int)(SESSION_TIMEOUT_MS / 1000));
       queueFirestoreLog("SESSION_TIMEOUT", activeStudentName, activeStudentUID, activeLoginTime, "", "", 0, 0,
-                        timeoutReason, FIRESTORE_COL_ANONYMOUS);
+                        timeoutReason, FIRESTORE_COL_ANONYMOUS,
+                        "Session Timeout (No Book Scanned)", "SUCCESS", "TIMEOUT", "ABANDONED_BEFORE_BOOK", "None");
 
       // Auditory and visual timeout notification on LCD and status peripherals
       showError("Session Expired ", "Please Try Again", "Student did not scan book tag within 18s");

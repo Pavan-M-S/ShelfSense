@@ -432,21 +432,27 @@ ShelfSense synchronizes with Google Cloud Firestore (`FIREBASE_PROJECT_ID: "shel
      - `active` (boolean / string / integer): Availability status (`true` for active, `false` for suspended/under repair).
 3. **`library_logs` Subcollections (`library_logs/records/{anonymous,successful,unsuccessful}`)**:
    - Parent container document `library_logs/records` is verified automatically on Core 0, hosting 3 subcollections:
-     - **`library_logs/records/successful`**: Verified physical book returns (`BOOK_RETURNED`, or `BOOK_PROCESSED` on racks without wired switches).
+     - **`library_logs/records/successful`**: Verified student logins (`STUDENT_SCAN_SUCCESS`), verified physical book returns (`BOOK_RETURNED`), and guidance completions on unwired racks (`BOOK_PROCESSED`).
      - **`library_logs/records/unsuccessful`**: Placement timeouts where student + book were scanned but no book was placed on the target switch within 18s (`BOOK_NOT_RETURNED`).
      - **`library_logs/records/anonymous`**: Wrong-order scans (`WRONG_TAG_ORDER`), unrecognized tags (`SECURITY_ALERT`), suspended card/book scans (`CARD_SUSPENDED`, `BOOK_SUSPENDED`), and 18s inactivity timeouts (`SESSION_TIMEOUT`).
    - **Document ID**: Generated timestamp (`YYYY-MM-DD_HHMMSS`), automatically suffixed `_1`, `_2`, ... when multiple events occur within the same second to avoid Firestore HTTP `409` document collisions.
    - **Fields**:
-     - `eventType` (string): `BOOK_RETURNED`, `BOOK_NOT_RETURNED`, `BOOK_PROCESSED`, `WRONG_TAG_ORDER`, `SECURITY_ALERT`, `CARD_SUSPENDED`, `BOOK_SUSPENDED`, `SESSION_TIMEOUT`.
+     - `eventType` (string): `STUDENT_SCAN_SUCCESS`, `BOOK_RETURNED`, `BOOK_NOT_RETURNED`, `BOOK_PROCESSED`, `WRONG_TAG_ORDER`, `SECURITY_ALERT`, `CARD_SUSPENDED`, `BOOK_SUSPENDED`, `SESSION_TIMEOUT`.
+     - `category` (string): `"successful"`, `"unsuccessful"`, or `"anonymous"`.
+     - `action` (string): Human-readable event summary (e.g., `"Student Scan Successful"`, `"Book Scan & Return Successful"`, `"Book Scanned But Not Returned"`, `"Book Tag Scanned Before Student ID"`).
      - `studentName` (string): Authenticated patron name.
      - `studentUID` (string): Authenticated student RFID tag.
+     - `studentScanStatus` (string): Stage result (`"SUCCESS"`, `"SUSPENDED"`, `"UNRECOGNIZED"`, `"WRONG_ORDER"`, `"N/A"`).
      - `loginTime` (string): Authentication timestamp.
      - `bookTitle` (string): Title of scanned book.
      - `bookUID` (string): RFID UID of scanned book tag.
+     - `bookScanStatus` (string): Stage result (`"SUCCESS"`, `"WAITING"`, `"SUSPENDED"`, `"UNRECOGNIZED"`, `"WRONG_ORDER"`, `"TIMEOUT"`, `"N/A"`).
      - `shelf` (integer): Assigned shelf number.
      - `rack` (integer): Assigned rack number.
+     - `returnStatus` (string): Return verification outcome (`"RETURNED_SWITCH_ACTIVE"`, `"NOT_RETURNED_TIMEOUT"`, `"GUIDANCE_ONLY_NO_SWITCH"`, `"WAITING_BOOK_SCAN"`, `"FAILED"`).
+     - `switchInfo` (string): Mapped/triggered physical limit switch details (e.g., `"SW#1 (GPIO32 S1R1#1) -> PRESENT"`).
      - `timestamp` (string): Transaction completion timestamp.
-     - `statusNote` (string): Informational note or security explanation, including `(SW#X: PRESENT/EMPTY)` when the book maps to a physical limit switch.
+     - `statusNote` (string): Full descriptive summary of what succeeded or failed.
 4. **`commands-log` Collection (Serial CLI Audit Trail)**:
    - **Document ID**: Timestamp of command execution (`YYYY-MM-DD_HHMMSS`, same convention as `library_logs`).
    - **Fields**:
