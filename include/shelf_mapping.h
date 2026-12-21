@@ -9,9 +9,11 @@
 //   - Shelf 1 = Left Side  | Shelf 2 = Right Side
 //   - Rack 1  = Bottom     | Rack 2  = Top (above Rack 1)
 //
-// Present 4-Switch Test Setup (wired COM -> GND, NO -> GPIO with INPUT_PULLUP):
-//   - Shelf 1 (Left), Rack 1 (Bottom): Switches 1, 2, 3 (3 books)
-//   - Shelf 1 (Left), Rack 2 (Top)   : Switch 4         (1 book out of 3)
+// Present 4-Slot Test Setup — Series / AND Logic (2 lever switches in series per slot, C+NO only):
+//   - Wiring per slot: GND -> SW_A(C) -> SW_A(NO) -> SW_B(C) -> SW_B(NO) -> GPIO (DO NOT use NC!)
+//   - Active-LOW AND : BOTH pressed -> LOW (PRESENT); 0 or 1 pressed -> HIGH (EMPTY / OPEN).
+//   - Shelf 1 (Left), Rack 1 (Bottom): Switches 1, 2, 3 (3 books, 6 series switches)
+//   - Shelf 1 (Left), Rack 2 (Top)   : Switch 4         (1 book out of 3, 2 series switches)
 // =========================================================================================
 
 // -----------------------------------------------------------------------------------------
@@ -21,7 +23,7 @@
 #define LIMIT_SW_2_PIN        33      // Switch 2 -> Shelf 1, Rack 1, Slot 2
 #define LIMIT_SW_3_PIN        14      // Switch 3 -> Shelf 1, Rack 1, Slot 3
 #define LIMIT_SW_4_PIN        16      // Switch 4 -> Shelf 1, Rack 2, Slot 1 (1 of 3)
-#define LIMIT_SW_ACTIVE_STATE LOW     // LOW when book presses switch to GND (INPUT_PULLUP)
+#define LIMIT_SW_ACTIVE_STATE LOW     // Active-LOW (series): LOW = BOTH switches pressed (placed), HIGH = 0 or 1 pressed
 #define LIMIT_SW_DEBOUNCE_MS  50      // 50ms mechanical contact debounce window
 
 // -----------------------------------------------------------------------------------------
@@ -43,7 +45,7 @@ const ShelfZone shelfZones[] = {
 const size_t NUM_SHELF_ZONES = sizeof(shelfZones) / sizeof(shelfZones[0]);
 
 // -----------------------------------------------------------------------------------------
-// 3. LIMIT SWITCH SLOT TABLE (1 Switch Pointed to Each Physical Book Slot)
+// 3. LIMIT SWITCH SLOT TABLE (1 GPIO = 2 Series Lever Switches per Physical Book Slot)
 // -----------------------------------------------------------------------------------------
 struct LimitSwitchSlot {
   uint8_t id;                   // Switch number (1..N)

@@ -45,16 +45,18 @@
  *   5V (VCC)   | External 5V / MB102  | No (Power)    | Brightness capped at 60/255 for MB102
  *   GND        | Common GND           | No (Fixed)    | Must share common GND with ESP32
  * 
- * 4b. BOOK PRESENCE LIMIT SWITCHES (4 Test Switches, INPUT_PULLUP to GND)
+ * 4b. BOOK PRESENCE LIMIT SWITCHES (4 Test Slots = 8 Lever Switches, Series / AND Logic)
  * -----------------------------------------------------------------------------------------
  *   Layout: Rack 1 = Bottom, Rack 2 = Top | Shelf 1 = Left Side, Shelf 2 = Right Side
  *   Switch #   | ESP32 GPIO | Physical Assignment        | Notes
  *  ------------+------------+----------------------------+----------------------------------
- *   Switch 1   | GPIO 32    | Shelf 1, Rack 1, Slot 1    | Book 1 on S1 R1 (INPUT_PULLUP)
- *   Switch 2   | GPIO 33    | Shelf 1, Rack 1, Slot 2    | Book 2 on S1 R1 (INPUT_PULLUP)
- *   Switch 3   | GPIO 14    | Shelf 1, Rack 1, Slot 3    | Book 3 on S1 R1 (INPUT_PULLUP)
- *   Switch 4   | GPIO 16    | Shelf 1, Rack 2, Slot 1    | Book 1/3 on S1 R2 (INPUT_PULLUP)
- *   * Wiring: Connect COM -> GND, NO -> GPIO (Book present = pressed = LOW; empty = HIGH).
+ *   Switch 1   | GPIO 32    | Shelf 1, Rack 1, Slot 1    | Book 1 on S1 R1 (2x series, INPUT_PULLUP)
+ *   Switch 2   | GPIO 33    | Shelf 1, Rack 1, Slot 2    | Book 2 on S1 R1 (2x series, INPUT_PULLUP)
+ *   Switch 3   | GPIO 14    | Shelf 1, Rack 1, Slot 3    | Book 3 on S1 R1 (2x series, INPUT_PULLUP)
+ *   Switch 4   | GPIO 16    | Shelf 1, Rack 2, Slot 1    | Book 1/3 on S1 R2 (2x series, INPUT_PULLUP)
+ *   * Series wiring (C+NO ONLY, DO NOT use NC!):
+ *     GND -> SW_A(C) -> SW_A(NO) -> SW_B(C) -> SW_B(NO) -> GPIO
+ *     BOTH pressed = LOW (PRESENT); 0 or 1 pressed = HIGH (EMPTY / OPEN).
  * 
  * 5. INTERACTIVE SERIAL MONITOR COMMANDS (115200 Baud)
  * -----------------------------------------------------------------------------------------
@@ -1753,7 +1755,7 @@ void printAllCommandsHelp() {
   Serial.println(F("    testlcd      : Test 16x2 I2C LCD bus ACK (0x27/0x3F) & backlight [NO LCD]."));
   Serial.println(F("    testserial   : Test USB Serial Monitor UART (115200 baud) [NO LCD]."));
   Serial.println(F("    testrfid     : Test RC522 RFID SPI reader & antenna registers [NO LCD]."));
-  Serial.println(F("    testswitches : Test 4 book limit switches (INPUT_PULLUP) & mappings [NO LCD]."));
+  Serial.println(F("    testswitches : Test 4 limit switch slots (8 series, active-LOW) & mappings [NO LCD]."));
   Serial.println(F("                   (Aliases: 'testswitch', 'switches')"));
   Serial.println(F("    testinternet : Test Wi-Fi, DNS, HTTPS TCP:443, NTP & Firebase [NO LCD]."));
   Serial.println(F("                   (Alias: 'testfirebase')"));
@@ -4255,7 +4257,7 @@ void refreshBookSwitchMappings() {
   }
 }
 
-// Initializes all 4 book-presence limit switches with internal INPUT_PULLUP resistors
+// Initializes all 4 book-presence limit switch slots (8 lever switches wired 2-in-series, INPUT_PULLUP)
 void initLimitSwitches() {
   unsigned long nowMs = millis();
   portENTER_CRITICAL(&limitSwMux);
@@ -4268,9 +4270,10 @@ void initLimitSwitches() {
   }
   portEXIT_CRITICAL(&limitSwMux);
 
-  Serial.println(F("[BOOT]     Limit Switches initialized (4x INPUT_PULLUP active-LOW):"));
+  Serial.println(F("[BOOT]     Limit Switches initialized (4 slots = 8 series lever switches, active-LOW):"));
   Serial.println(F("           S1 (Left) R1 (Bottom): SW#1=GPIO32, SW#2=GPIO33, SW#3=GPIO14 (3 books)"));
   Serial.println(F("           S1 (Left) R2 (Top)   : SW#4=GPIO16 (1 of 3 books)"));
+  Serial.println(F("           Series wiring: GND -> SW_A(C/NO) -> SW_B(C/NO) -> GPIO (DO NOT use NC!)."));
   refreshBookSwitchMappings();
 }
 
@@ -4331,7 +4334,7 @@ void updateLimitSwitches() {
         Serial.print(bookUid);
         Serial.print(F("]"));
       }
-      Serial.println(reading ? F(" -> BOOK PLACED (PRESSED/LOW)") : F(" -> BOOK REMOVED (EMPTY/HIGH)"));
+      Serial.println(reading ? F(" -> BOOK PLACED (BOTH PRESSED/LOW)") : F(" -> EMPTY OR 1 PRESSED (OPEN/HIGH)"));
 
       char logMsg[128];
       snprintf(logMsg, sizeof(logMsg), "SW#%u(G%u S%uR%u#%u) %.64s -> %s",
@@ -4347,10 +4350,10 @@ void updateLimitSwitches() {
   }
 }
 
-// Tests all 4 INPUT_PULLUP limit switches & prints live book mappings WITHOUT touching LCD
+// Tests all 4 INPUT_PULLUP series limit switch slots & prints live book mappings WITHOUT touching LCD
 bool runLimitSwitchesTest(String& summaryOut) {
   Serial.println(F("---------------------------------------------------"));
-  Serial.println(F("[TEST-SWITCH] Checking 4 Book Limit Switches (INPUT_PULLUP, No LCD output)..."));
+  Serial.println(F("[TEST-SWITCH] Checking 4 Book Limit Switch Slots (8 series, active-LOW, No LCD output)..."));
 
   summaryOut = "[TEST-SWITCH] ";
   for (size_t i = 0; i < NUM_LIMIT_SWITCHES; i++) {
@@ -4399,7 +4402,7 @@ bool runLimitSwitchesTest(String& summaryOut) {
                   ")=" + String(isPresent ? "PRESENT" : "EMPTY") +
                   (mapped ? ("[" + String(bookTitle) + "]") : "");
   }
-  Serial.println(F("[TEST-SWITCH] Limit switch read check PASS (INPUT_PULLUP active-LOW)."));
+  Serial.println(F("[TEST-SWITCH] Limit switch read check PASS (active-LOW, C+NO series AND, 50ms debounce)."));
   Serial.println(F("---------------------------------------------------"));
   return true;
 }
@@ -7094,7 +7097,7 @@ void runHardwareDiagnostics() {
   clearLedStrip();
   logSuccess(F("WS2812B 60-LED strip startup sweep complete (strip cleared)"));
 
-  // 3c. Initialize Book-Presence Limit Switches (4x INPUT_PULLUP) & Map ROM Books
+  // 3c. Initialize Book-Presence Limit Switches (4 slots = 8 series lever switches, INPUT_PULLUP) & Map ROM Books
   initLimitSwitches();
 
   // 4. Print Database Configuration Summary
@@ -7474,7 +7477,7 @@ void checkSerialCommands() {
           execStatus = ok ? "COMPLETED" : "FAILED";
         } else if (normCmd == "testswitches" || normCmd == "testswitch" || normCmd == "switches") {
           bool ok = runLimitSwitchesTest(serialOutput);
-          actionSummary = "Tested all 4 INPUT_PULLUP book limit switches and displayed live book-to-switch mappings without displaying on LCD.";
+          actionSummary = "Tested all 4 INPUT_PULLUP series limit switch slots (8 switches) and displayed live book-to-switch mappings without displaying on LCD.";
           execStatus = ok ? "COMPLETED" : "FAILED";
         } else if (normCmd == "testinternet" || normCmd == "testfirebase") {
           bool ok = runInternetAndFirebaseTest(serialOutput);
@@ -7529,7 +7532,7 @@ void loop() {
   // Check for interactive Serial Monitor commands (e.g. typing "all", "rom", "upt", "clr", "clrupt")
   checkSerialCommands();
 
-  // Poll 4 debounced book-presence limit switches (non-blocking)
+  // Poll 4 debounced book-presence limit switch slots (8 series switches, active-LOW, non-blocking)
   updateLimitSwitches();
 
   // Periodic 30-second system clock & calendar broadcast to Serial Monitor
