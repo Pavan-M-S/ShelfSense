@@ -64,7 +64,7 @@
   - Automatically compares local ROM against Firestore every 20 seconds when idle (printing `[ROM-SYNC]` countdown marks at `18, 15, 13, 8, 5, 4, 3, 2, 1` seconds remaining, plus immediately after completed rounds) and hot-reloads diffs into NVS without rebooting the ESP32.
 - **WS2812B Shelf Zone LED Guidance & Physical Limit Switches**:
   - Drives a 60-LED WS2812B strip on `GPIO 13` divided into a 2×2 shelf/rack zone layout configured in [`include/shelf_mapping.h`](include/shelf_mapping.h): **Shelf 1 (Left)** Rack 1 (`0–14`), Shelf 1 Rack 2 (`15–29`), **Shelf 2 (Right)** Rack 1 (`30–44`), and Shelf 2 Rack 2 (`45–59`), where Rack 1 is always the bottom rack and Rack 2 is above it. Strip brightness is capped at `60/255` (`LED_STRIP_BRIGHTNESS`).
-  - Reads 4 `INPUT_PULLUP` micro limit switches (`GPIO 32`, `33`, `14`, `16`) with `50 ms` debouncing (`LIMIT_SW_DEBOUNCE_MS`) to track real-time physical book slot occupancy (`LOW` = PRESENT, `HIGH` = EMPTY), mapped to cataloged books via [`include/shelf_mapping.h`](include/shelf_mapping.h).
+  - Reads 4 `INPUT_PULLUP` limit switch slots (`GPIO 32`, `33`, `14`, `16` — 8 lever switches wired **2-in-series / AND** per slot) with `50 ms` debouncing (`LIMIT_SW_DEBOUNCE_MS`) to track real-time physical book slot occupancy (`LOW` = **both** switches pressed / `PRESENT`, `HIGH` = 0 or 1 pressed / `EMPTY`), mapped to cataloged books via [`include/shelf_mapping.h`](include/shelf_mapping.h).
 - **WPA2-Protected Wi-Fi Captive Portal (`ShelfSense-Setup`)**:
   - Attempts `WIFI_STA` first on boot using saved NVS credentials (`"wifi_cred"`) or `include/secrets.h` defaults (clearing stale NVS passwords if `include/secrets.h` updates the password for the same SSID). Applies a 30-second disconnect grace period (`WIFI_DISCONNECT_GRACE_PERIOD_MS = 30000`) with reconnection retries before falling back to the `ShelfSense-Setup` SoftAP (`http://192.168.4.1`). Features RFC 8910 DHCP Option 114 and OS captive-network-assistant probes, LCD credential/connection feedback, and automatic 25-second STA recovery attempts when no SoftAP clients are attached.
 - **Local LAN Web Dashboard (`DASHBOARD_PORT = 8080`)**:
@@ -367,16 +367,29 @@ Whenever any command (`all`, `rom`, `clr`, `upt`, `clrupt`, etc.) is received in
 | **5V (VCC)** | Power Rail | External `5V` / MB102 | Brightness capped at `60/255` (`LED_STRIP_BRIGHTNESS`) |
 | **GND** | Ground | `GND` | Must share a common ground with ESP32 |
 
-### 4b. Book Presence Limit Switches (`INPUT_PULLUP`)
+### 4b. Book Presence Limit Switches (`INPUT_PULLUP`, 2-in-Series / AND Logic)
 
-Each micro limit switch monitors physical book presence for a slot (`COM -> GND`, `NO -> GPIO`, `INPUT_PULLUP`, `50 ms` debounce via `LIMIT_SW_DEBOUNCE_MS`). Resting on the lever pulls the pin `LOW` (`PRESENT`); lifting the book releases it to `HIGH` (`EMPTY`):
+Each slot uses **2 micro lever limit switches wired in series** (`C` + `NO` only — **do NOT use `NC`**!) with internal `INPUT_PULLUP` and `50 ms` debounce (`LIMIT_SW_DEBOUNCE_MS`):
+
+```text
+GND ──[ Switch A: C ]──[ NO ]──[ Switch B: C ]──[ NO ]── ESP32 GPIO
+```
+
+| Switches Pressed | GPIO Level | Detected State |
+| :--- | :--- | :--- |
+| **0 pressed** (book removed) | `HIGH` (`3.3V`) | `EMPTY / OPEN` |
+| **1 pressed** (tilted / half-placed) | `HIGH` (`3.3V`) | `EMPTY / OPEN` *(does not falsely trigger present)* |
+| **2 pressed** (both seated flat) | **`LOW` (`0V`)** | **`PRESENT`** |
 
 | Switch | Macro / Pin | Physical Location | Notes |
 | :--- | :--- | :--- | :--- |
-| **SW #1** | `LIMIT_SW_1_PIN` (`GPIO 32`) | Shelf 1, Rack 1, Slot 1 | Left bay, bottom rack — book 1 of 3 |
-| **SW #2** | `LIMIT_SW_2_PIN` (`GPIO 33`) | Shelf 1, Rack 1, Slot 2 | Left bay, bottom rack — book 2 of 3 |
-| **SW #3** | `LIMIT_SW_3_PIN` (`GPIO 14`) | Shelf 1, Rack 1, Slot 3 | Left bay, bottom rack — book 3 of 3 |
-| **SW #4** | `LIMIT_SW_4_PIN` (`GPIO 16`) | Shelf 1, Rack 2, Slot 1 | Left bay, top rack — 1 switch across 3 slots |
+| **SW #1** | `LIMIT_SW_1_PIN` (`GPIO 32`) | Shelf 1, Rack 1, Slot 1 | Left bay, bottom rack — book 1 of 3 (2x series) |
+| **SW #2** | `LIMIT_SW_2_PIN` (`GPIO 33`) | Shelf 1, Rack 1, Slot 2 | Left bay, bottom rack — book 2 of 3 (2x series) |
+| **SW #3** | `LIMIT_SW_3_PIN` (`GPIO 14`) | Shelf 1, Rack 1, Slot 3 | Left bay, bottom rack — book 3 of 3 (2x series) |
+| **SW #4** | `LIMIT_SW_4_PIN` (`GPIO 16`) | Shelf 1, Rack 2, Slot 1 | Left bay, top rack — 1 slot across 3 (2x series) |
+
+> [!NOTE]
+> **Series Limitation**: Because `0` and `1` pressed both read `HIGH` on a single digital pin, series wiring prevents false `PRESENT` readings for tilted books, though it cannot separately show a `"Place Book Properly"` warning when only one lever is pressed.
 
 > [!NOTE]
 > **Physical Layout Convention**: **Shelf 1** = Left side, **Shelf 2** = Right side; **Rack 1** = Bottom rack, **Rack 2** = Top rack. Pin assignments and custom UID-to-switch mappings live in [`include/shelf_mapping.h`](include/shelf_mapping.h).
@@ -628,7 +641,8 @@ ShelfSense outputs categorized, human-readable serial logs for complete runtime 
 ### 5. Limit Switch Always Reads `EMPTY` or `PRESENT`
 - **Symptoms**: `testswitches` or the LAN dashboard does not flip between `PRESENT` and `EMPTY` when pressing a micro switch lever.
 - **Resolution**:
-  - Verify wiring matches `INPUT_PULLUP` logic (`COM` to `GND`, `NO` to `GPIO 32/33/14/16`). Do not wire `NC` or pull the pin to `5V`.
+  - Verify **series (AND)** wiring using `C` (COM) and `NO` only: `GND -> SW_A(C) -> SW_A(NO) -> SW_B(C) -> SW_B(NO) -> GPIO 32/33/14/16`. Do not wire `NC` or pull the pin to `5V`.
+  - Both switches in a slot must be pressed simultaneously to pull the GPIO `LOW` (`PRESENT`); 0 or 1 pressed reads `HIGH` (`EMPTY`).
   - Confirm book UIDs or `(shelf, rack)` values match [`include/shelf_mapping.h`](include/shelf_mapping.h) and check `LIMIT_SW_DEBOUNCE_MS` (`50 ms`).
 
 - **Testing Checklist (Serial Monitor @ 115200)**:
@@ -646,7 +660,7 @@ ShelfSense/
 ├── include/
 │   ├── secrets.example.h    # Safe credential template for Wi-Fi & Firebase macros
 │   ├── secrets.h            # Local Wi-Fi & Firebase credentials (gitignored)
-│   └── shelf_mapping.h      # 4 limit switch GPIOs, 2x2 shelfZones[], and BOOK_SWITCH_MAP[]
+│   └── shelf_mapping.h      # 4 limit switch slots (8 series switches), 2x2 shelfZones[], and BOOK_SWITCH_MAP[]
 ├── lib/                     # Custom local libraries
 ├── src/
 │   └── main.cpp             # FreeRTOS dual-core engine, Firestore worker, NVS ROM, FSM, RFID, limit switches & LAN dashboard
