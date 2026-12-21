@@ -194,20 +194,20 @@ Only LED, strip, and buzzer commands show test status on the 16x2 LCD (`[LCD ON]
 | `testswitches` *(or `testswitch`, `switches`)* | `[NO LCD]` | **Limit Switches Diagnostic**: Prints live GPIO readings, debounced states (`PRESENT` / `EMPTY`), physical `(Shelf, Rack, Slot)` locations, and mapped book titles for `SW#1`–`SW#4`. |
 | `testinternet` *(or `testfirebase`)* | `[NO LCD]` | **Internet & Firebase Test**: Verifies Wi-Fi link, NTP clock sync, Firebase auth readiness, and Firestore connectivity. |
 
-### 1. Combined (Global) Cache Commands
+### 1. Combined (Global) Cache Commands (All 3: Students + Books + Switches)
 | Command | Action & Behavior |
 | :--- | :--- |
-| `rom` | **Inspect Full ROM**: Dumps all cached student records, registered book catalog, buffered offline logs, heap RAM, and Wi-Fi link status. |
-| `upt` | **Force Cloud Update (Both)**: Triggers an immediate, on-demand synchronization of both Firestore collections (`student_names` and `book_names`) to ROM and flushes offline logs. Diffs hot-reload directly into NVS without rebooting. |
-| `clr` | **Clear All ROM & Enter REST Mode**: Erases all cached students, books, and offline logs from NVS flash and sets the system to REST mode. Runs silently in the background without LCD disruption. If a card or book is scanned while in REST mode, the LCD alerts `"ROM Empty / System Rest Mode"`. Logs before state (all data), command run, serial output, and after state (0 left) to Firestore. |
-| `clrupt`| **Clear ROM & Fresh Sync Both**: Clears local ROM and memory, then immediately downloads and caches a fresh student roster and book catalog from Firestore without hardware reboot. |
+| `rom` | **Inspect Full ROM**: Dumps all cached student records, book catalog, switch connections (`"switches"`), buffered offline logs, heap RAM, and Wi-Fi link status. |
+| `upt` | **Force Cloud Update (All 3)**: Triggers an immediate, on-demand synchronization of `student_names`, `book_names`, and `switches_connection` to ROM and flushes offline logs. Diffs hot-reload directly into NVS without rebooting. |
+| `clr` | **Clear All ROM & Enter REST Mode**: Erases all cached students, books, switches, and offline logs from NVS flash and sets the system to REST mode. Runs silently in the background without LCD disruption. If a card or book is scanned while in REST mode, the LCD alerts `"ROM Empty / System Rest Mode"`. Logs before state (all data), command run, serial output, and after state (0 left) to Firestore. |
+| `clrupt`| **Clear ROM & Fresh Sync All 3**: Clears local ROM and memory, then immediately downloads and caches fresh `student_names`, `book_names`, and `switches_connection` from Firestore without hardware reboot. |
 
 ### 2. Student-Specific Commands (`*s`)
 | Command | Action & Behavior |
 | :--- | :--- |
 | `roms` | **Inspect Student ROM**: Dumps only the cached student roster (`[ROM-STUDENTS]`) with `UID`, `Name`, and active/suspended status. |
 | `upts` | **Force Student Sync**: Triggers an immediate on-demand synchronization of the Firestore `student_names` collection to ROM. |
-| `clrs` | **Clear Student ROM**: Erases the student roster cache (`"students"` namespace) from persistent ROM. Book catalog and offline logs remain intact. |
+| `clrs` | **Clear Student ROM**: Erases the student roster cache (`"students"` namespace) from persistent ROM. Books, switches, and offline logs remain intact. |
 | `clrupts`| **Fresh Sync Students**: Clears the student cache and immediately downloads a fresh roster from `student_names` in Firestore without reboot. |
 
 ### 3. Book-Specific Commands (`*b`)
@@ -215,8 +215,16 @@ Only LED, strip, and buzzer commands show test status on the 16x2 LCD (`[LCD ON]
 | :--- | :--- |
 | `romb` | **Inspect Book ROM**: Dumps only the cached book catalog (`[ROM-BOOKS]`) with `UID`, `Title`, `Shelf`, `Rack`, and status. |
 | `uptb` | **Force Book Sync**: Triggers an immediate on-demand synchronization of the Firestore `book_names` collection to ROM. |
-| `clrb` | **Clear Book ROM**: Erases the book catalog cache (`"books"` namespace) from persistent ROM. Student roster and offline logs remain intact. |
+| `clrb` | **Clear Book ROM**: Erases the book catalog cache (`"books"` namespace) from persistent ROM. Students, switches, and offline logs remain intact. |
 | `clruptb`| **Fresh Sync Books**: Clears the book cache and immediately downloads a fresh book catalog from `book_names` in Firestore without reboot. |
+
+### 4. Switch-Specific Commands (`*sw`)
+| Command | Action & Behavior |
+| :--- | :--- |
+| `romsw` *(aliases: `romswitch`, `romswitches`)* | **Inspect Switch ROM**: Dumps only the cached switch connections (`[ROM-SWITCHES]`) with Doc ID (`SW1`..`SWN`), `GPIO`, pull-up mode, `(Shelf, Rack, Slot)`, optional pinned `bookUID`, and active/disabled status. |
+| `uptsw` *(aliases: `uptswitch`, `uptswitches`)* | **Force Switch Sync**: Triggers an immediate on-demand synchronization of the Firestore `switches_connection` collection to ROM. |
+| `clrsw` *(aliases: `clrswitch`, `clrswitches`)* | **Clear Switch ROM**: Erases the switch connections cache (`"switches"` namespace) from persistent ROM. Students, books, and offline logs remain intact. |
+| `clruptsw` *(aliases: `clruptswitch`, `clruptswitches`)* | **Fresh Sync Switches**: Clears the switch cache and immediately downloads a fresh `switches_connection` config from Firestore without reboot. |
 
 ### 4. Wi-Fi & Captive Portal Commands
 | Command | Action & Behavior |
@@ -441,9 +449,25 @@ ShelfSense synchronizes with Google Cloud Firestore (`FIREBASE_PROJECT_ID: "shel
      - `name` / `title` (string): Book title (e.g., `"book2"`).
      - `shelf` (integer): Assigned shelf number (`1` = Left, `2` = Right).
      - `rack` (integer): Assigned rack number (`1` = Bottom, `2` = Top).
-     - `slot` / `switch` (integer, optional): Explicit limit switch index (`1..4`) overriding positional auto-mapping.
+     - `slot` / `switch` (integer, optional): Explicit limit switch index (`1..N`) overriding positional auto-mapping.
      - `active` (boolean / string / integer): Availability status (`true` for active, `false` for suspended/under repair).
-3. **`library_logs` Subcollections (`library_logs/records/{anonymous,successful,unsuccessful}`)**:
+3. **`switches_connection` Collection (Root Limit Switch Configuration)**:
+   - **Document ID**: Unique switch slot ID (`SW1`, `SW2`, `SW3`, `SW4` — auto-seeded from `DEFAULT_LIMIT_SWITCHES[]` in [`include/shelf_mapping.h`](include/shelf_mapping.h) if the collection is empty).
+   - **Fields**:
+     - `id` (integer): Numeric switch slot ID (`1..N`; derived from trailing digits of doc ID if omitted).
+     - `pin` (integer): ESP32 GPIO number (validated by `isSafeEsp32SwitchPin()` — blocks `0`, `1`, `3`, `6–11`, SPI/I2C/LED/buzzer/strip pins, and unexposed pads).
+     - `pullup` (string): `"INPUT_PULLUP"` or `"INPUT"` (input-only GPIOs `34, 35, 36, 39` always force `"INPUT"`).
+     - `shelf` (integer): Assigned shelf (`1` = Left, `2` = Right).
+     - `rack` (integer): Assigned rack (`1` = Bottom, `2` = Top).
+     - `slot` (integer): Slot index within that shelf+rack (`1..3`).
+     - `bookUID` (string, optional): Pinned uppercase Book UID (takes highest priority in mapping).
+     - `active` (boolean / string / integer): Enable/disable flag (`true` = active, `false` = disabled).
+     - `wiring` (string): `"SERIES_AND_C_NO"`.
+   - **Auto-Sync Cadence (20s idle interval)**:
+     - **Boot sync**: Fetches all 3 (`student_names`, `book_names`, `switches_connection`).
+     - **Odd cycles (1st, 3rd, 5th…)**: Syncs all 3 (`student_names` + `book_names` + `switches_connection`).
+     - **Even cycles (2nd, 4th, 6th…)**: Syncs `student_names` + `book_names` only (switches skipped).
+4. **`library_logs` Subcollections (`library_logs/records/{anonymous,successful,unsuccessful}`)**:
    - Parent container document `library_logs/records` is verified automatically on Core 0, hosting 3 subcollections:
      - **`library_logs/records/successful`**: Verified student logins (`STUDENT_SCAN_SUCCESS`), verified physical book returns (`BOOK_RETURNED`), and guidance completions on unwired racks (`BOOK_PROCESSED`).
      - **`library_logs/records/unsuccessful`**: Placement timeouts where student + book were scanned but no book was placed on the target switch within 18s (`BOOK_NOT_RETURNED`).
@@ -466,7 +490,7 @@ ShelfSense synchronizes with Google Cloud Firestore (`FIREBASE_PROJECT_ID: "shel
      - `switchInfo` (string): Mapped/triggered physical limit switch details (e.g., `"SW#1 (GPIO32 S1R1#1) -> PRESENT"`).
      - `timestamp` (string): Transaction completion timestamp.
      - `statusNote` (string): Full descriptive summary of what succeeded or failed.
-4. **`commands-log` Collection (Serial CLI Audit Trail)**:
+5. **`commands-log` Collection (Serial CLI Audit Trail)**:
    - **Document ID**: Timestamp of command execution (`YYYY-MM-DD_HHMMSS`, same convention as `library_logs`).
    - **Fields**:
      - `command` (string): The command string entered by operator (e.g., `"clr"`, `"all"`, `"rom"`, `"upt"`).
@@ -483,20 +507,22 @@ ShelfSense synchronizes with Google Cloud Firestore (`FIREBASE_PROJECT_ID: "shel
 
 ### Offline-First NVS Flash Caching
 
-Student and book records are stored locally in the `"students"` and `"books"` Preferences namespaces using serialized key-value formats:
+Student, book, and switch records are stored locally in the `"students"`, `"books"`, and `"switches"` Preferences namespaces using serialized key-value formats:
 ```text
 Namespace "students": Key: <UID>  ->  Value: "<Name>|<1 or 0>"
 Namespace "books":    Key: <UID>  ->  Value: "<Title>|<Shelf>|<Rack>|<1 or 0>|<Slot>"
+Namespace "switches": Key: <SWID> ->  Value: "<id>|<pin>|<pullup 1/0>|<shelf>|<rack>|<slot>|<active 1/0>|<bookUID>"
 ```
-Index keys `__uids__` in both namespaces maintain a comma-separated list of all cached IDs for rapid traversal (and 4-part `"books"` entries remain backward-compatible). Buffered offline events in `"off_logs"` automatically evict unrecoverable `HTTP 409`/`400` documents after logging.
+Index keys `__uids__` in all three namespaces maintain a comma-separated list of cached IDs for rapid traversal (and 4-part `"books"` entries remain backward-compatible). Buffered offline events in `"off_logs"` automatically evict unrecoverable `HTTP 409`/`400` documents after logging.
 
 ### Shelf, Rack & Limit Switch Mapping (`include/shelf_mapping.h`)
 
-All cataloged books are loaded strictly from Firestore `book_names` (no hardcoded book fallback remains in `src/main.cpp`). Physical LED strip zones and book-to-switch bindings are configured separately in [`include/shelf_mapping.h`](include/shelf_mapping.h):
+All cataloged books are loaded strictly from Firestore `book_names` (no hardcoded book fallback remains in `src/main.cpp`). Limit switch connections are loaded from NVS `"switches"` / Firestore `switches_connection` (falling back to and auto-seeding `DEFAULT_LIMIT_SWITCHES[]` in [`include/shelf_mapping.h`](include/shelf_mapping.h)). Book-to-switch bindings resolve in this priority order:
 
-1. **Pass 1 — Explicit UID Pinning (`BOOK_SWITCH_MAP[]`)**: Highest-priority static bindings in [`include/shelf_mapping.h`](include/shelf_mapping.h) mapping a book RFID UID directly to `switchIndex` (`1..4`).
-2. **Pass 2 — Firestore Field Override (`slot` / `switch`)**: If a `book_names` document includes an integer `slot` or `switch` field (`1..4`), it binds directly to that switch.
-3. **Pass 3 — Sequential `(shelf, rack)` Auto-Mapping**: Remaining unpinned books on a matching `(shelf, rack)` automatically bind in catalog order to any unassigned limit switches on that same rack (`SW#1`–`SW#3` on `S1 R1`, `SW#4` on `S1 R2`).
+1. **Pass 1a — Firestore `switches_connection.bookUID`**: Highest-priority cloud-synced pinning from `switches_connection`.
+2. **Pass 1b — Static Fallback (`BOOK_SWITCH_MAP[]`)**: Optional fallback UID overrides in [`include/shelf_mapping.h`](include/shelf_mapping.h).
+3. **Pass 2 — Firestore Field Override (`slot` / `switch`)**: If a `book_names` document includes an integer `slot` or `switch` field (`1..N`), it binds directly to that active switch.
+4. **Pass 3 — Sequential `(shelf, rack)` Auto-Mapping**: Remaining unpinned books on a matching `(shelf, rack)` automatically bind in catalog order to any unassigned active limit switches on that same rack (`SW1`–`SW3` on `S1 R1`, `SW4` on `S1 R2`).
 
 ---
 
