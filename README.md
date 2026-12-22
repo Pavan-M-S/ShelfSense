@@ -689,7 +689,7 @@ ShelfSense/
 │   └── shelf_mapping.h      # 4 limit switch slots (8 series switches), 2x2 shelfZones[], and BOOK_SWITCH_MAP[]
 ├── lib/                     # Custom local libraries
 ├── src/
-│   └── main.cpp             # FreeRTOS dual-core engine, Firestore worker, NVS ROM, FSM, RFID, limit switches & LAN dashboard
+│   └── main.cpp             # FreeRTOS dual-core engine, Firestore worker, NVS ROM, FSM, RFID, limit switches & LAN dashboard (refactored to 6,097 lines; shared NVS/Firestore/ROM helpers & compact PROGMEM web assets)
 ├── test/                    # Unit testing suites
 ├── .gitignore               # Ignores .pio, IDE cache & include/secrets.h
 ├── platformio.ini           # PlatformIO config (huge_app.csv, esp32_exception_decoder, Firebase, WiFiManager & NeoPixel)
