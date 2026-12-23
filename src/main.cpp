@@ -124,10 +124,11 @@
  *    to a dedicated Firestore collection 'commands-log' with timestamp document IDs.
  *  - 30-SECOND SYSTEM CLOCK BROADCAST: Every 30 seconds, full calendar and time details
  *    (Year, Month, Date, Day of Week, Time 24h/12h, Timezone, Uptime) are printed to Serial.
- *  - SILENT BACKGROUND CLOUD SYNC: Every 20s when idle (with Serial countdown at
- *    18, 15, 13, 8, 5, 4, 3, 2, 1s), 'student_names' & 'book_names' diff-sync on Core 0,
- *    and 'switches_connection' syncs every alternate cycle (1st: all 3, 2nd: students+books,
- *    3rd: all 3, ...). Return events log into 'library_logs/records/{anonymous,successful,unsuccessful}'.
+ *  - SILENT BACKGROUND CLOUD SYNC: Every 15s when idle (with Serial countdown at
+ *    13, 10, 8, 5, 4, 3, 2, 1s), 'student_names' diff-syncs every cycle on Core 0,
+ *    and 'book_names' + 'switches_connection' sync every odd cycle (1st: all 3,
+ *    2nd: students only, 3rd: all 3, ...). Return events log into
+ *    'library_logs/records/{anonymous,successful,unsuccessful}'.
  *  - LCD SEPARATION: Hardware LED/buzzer/strip tests show on LCD; all system/pending/flush
  *    CLI commands and cloud diagnostics stay strictly on Serial & Firestore.
  *  - SERIAL DIAGNOSTICS: Every network change, NTP sync, RFID read, switch change,
@@ -259,7 +260,7 @@ LiquidCrystal_I2C lcd(LCD_I2C_ADDR, LCD_COLUMNS, LCD_ROWS);
 Adafruit_NeoPixel strip(NUM_LEDS, LED_STRIP_PIN, NEO_GRB + NEO_KHZ800);
 
 // Mobizt Firebase Data Objects (Dedicated to Core 0 background Firestore worker)
-FirebaseData fbdo;     // Core 0: Background Firestore worker (20s roster sync, log queue, offline flush)
+FirebaseData fbdo;     // Core 0: Background Firestore worker (15s auto-sync, log queue, offline flush)
 FirebaseAuth auth;
 FirebaseConfig config;
 volatile bool firebaseReadyState = false; // Thread-safe mirror of Firebase.ready() for Core 1 reads
@@ -1010,7 +1011,7 @@ static void bufferPendingCommandLog(CommandLogItem* item, const char* context) {
   }
 }
 
-// FreeRTOS Background Task running on Core 0 to handle Wi-Fi, Firestore sync & 20s roster polling
+// FreeRTOS Background Task running on Core 0 to handle Wi-Fi, Firestore sync & 15s auto-sync polling
 void firestoreSyncTask(void* pvParameters) {
   Serial.println(F("[FIREBASE] Background Firestore sync worker task started on Core 0"));
 
@@ -1059,7 +1060,7 @@ void firestoreSyncTask(void* pvParameters) {
   config.timeout.wifiReconnect = 5 * 1000;
 
   Firebase.reconnectNetwork(true);
-  fbdo.setResponseSize(8192);
+  fbdo.setResponseSize(12288);
 
   Firebase.begin(&config, &auth);
   Serial.print(F("[FIREBASE] Client library initialized for: "));
@@ -1083,9 +1084,9 @@ void firestoreSyncTask(void* pvParameters) {
   bool initialSyncDone = false;
   unsigned long lastRosterCheckTime = 0;
   unsigned long lastOfflineFlushTime = 0;
-  const unsigned long ROSTER_CHECK_INTERVAL_MS = 20000;   // Auto-sync students & books from Firestore to ROM every 20s
+  const unsigned long ROSTER_CHECK_INTERVAL_MS = 15000;   // Auto-sync every 15s (odd: S+B+SW, even: S only)
   const unsigned long OFFLINE_FLUSH_INTERVAL_MS = 15000;  // Flush offline ROM logs every 15 seconds
-  static const unsigned long syncCountdownMarks[] = { 18, 15, 13, 8, 5, 4, 3, 2, 1 };
+  static const unsigned long syncCountdownMarks[] = { 13, 10, 8, 5, 4, 3, 2, 1 };
   const size_t NUM_SYNC_COUNTDOWN_MARKS = sizeof(syncCountdownMarks) / sizeof(syncCountdownMarks[0]);
   size_t nextSyncMarkIdx = 0;
 
@@ -1251,13 +1252,13 @@ void firestoreSyncTask(void* pvParameters) {
         }
       }
 
-      // Periodic 20-second diff sync (skipped during active patron interaction or queue load):
-      //   - Odd cycles (1st, 3rd, 5th, ...): Students + Books + Switches (ALL 3)
-      //   - Even cycles (2nd, 4th, 6th, ...): Students + Books ONLY
+      // Periodic 15-second diff sync (skipped during active patron interaction or queue load):
+      //   - Odd cycles (1st, 3rd, 5th, ... — every 30s): Students + Books + Switches (ALL 3)
+      //   - Even cycles (2nd, 4th, 6th, ...): Students ONLY
       if (!systemRestMode && initialSyncDone && currentState == WAITING_FOR_STUDENT &&
           uxQueueMessagesWaiting(firestoreQueue) == 0 && uxQueueMessagesWaiting(commandLogQueue) == 0) {
         unsigned long elapsedSinceSyncMs = millis() - lastRosterCheckTime;
-        bool nextIncludesSwitches = (((sharedPeriodicSyncCycle + 1UL) % 2UL) == 1UL);
+        bool nextIncludesBooksAndSwitches = (((sharedPeriodicSyncCycle + 1UL) % 2UL) == 1UL);
         if (elapsedSinceSyncMs < ROSTER_CHECK_INTERVAL_MS) {
           unsigned long remSec = (ROSTER_CHECK_INTERVAL_MS - elapsedSinceSyncMs + 999UL) / 1000UL;
           if (nextSyncMarkIdx < NUM_SYNC_COUNTDOWN_MARKS && remSec <= syncCountdownMarks[nextSyncMarkIdx]) {
@@ -1268,9 +1269,9 @@ void firestoreSyncTask(void* pvParameters) {
               markSec = syncCountdownMarks[nextSyncMarkIdx];
               nextSyncMarkIdx++;
             }
-            Serial.print(nextIncludesSwitches
+            Serial.print(nextIncludesBooksAndSwitches
                              ? F("[ROM-SYNC] Updating Student, Book & Switch ROM in ")
-                             : F("[ROM-SYNC] Updating Student & Book ROM in "));
+                             : F("[ROM-SYNC] Updating Student ROM in "));
             Serial.print(markSec);
             Serial.println(F("s..."));
           }
@@ -1280,27 +1281,27 @@ void firestoreSyncTask(void* pvParameters) {
           nextSyncMarkIdx = 0;
           sharedPeriodicSyncCycle = sharedPeriodicSyncCycle + 1UL;
           uint32_t curCycle = sharedPeriodicSyncCycle;
-          bool syncSwitchesThisCycle = ((curCycle % 2UL) == 1UL);
+          bool syncBooksAndSwitches = ((curCycle % 2UL) == 1UL);
 
           Serial.print(F("[ROM-SYNC] Auto-sync cycle #"));
           Serial.print(curCycle);
-          Serial.println(syncSwitchesThisCycle
-                             ? F(" (All 3: student_names, book_names, switches_connection)")
-                             : F(" (2 only: student_names, book_names; switches skipped this cycle)"));
+          Serial.println(syncBooksAndSwitches
+                             ? F(" (Odd — All 3: student_names, book_names, switches_connection)")
+                             : F(" (Even — Students only: student_names; books & switches skipped)"));
 
-          Serial.println(F("[AUTH-SYNC] 20s idle interval elapsed. Checking Firestore 'student_names' vs ROM..."));
+          Serial.println(F("[AUTH-SYNC] 15s idle interval elapsed. Checking Firestore 'student_names' vs ROM..."));
           bool studentDiff = false;
           compareAndSyncRoster(false /* periodic */, studentDiff);
           vTaskDelay(pdMS_TO_TICKS(500));
 
-          Serial.println(F("[BOOK-SYNC] 20s idle interval elapsed. Checking Firestore 'book_names' vs ROM..."));
           bool bookDiff = false;
-          compareAndSyncBooks(false /* periodic */, bookDiff);
-          vTaskDelay(pdMS_TO_TICKS(500));
-
           bool switchDiff = false;
-          if (syncSwitchesThisCycle) {
-            Serial.println(F("[SWITCH-SYNC] Alternate 20s sync cycle. Checking Firestore 'switches_connection' vs ROM..."));
+          if (syncBooksAndSwitches) {
+            Serial.println(F("[BOOK-SYNC] Odd 15s sync cycle. Checking Firestore 'book_names' vs ROM..."));
+            compareAndSyncBooks(false /* periodic */, bookDiff);
+            vTaskDelay(pdMS_TO_TICKS(500));
+
+            Serial.println(F("[SWITCH-SYNC] Odd 15s sync cycle. Checking Firestore 'switches_connection' vs ROM..."));
             compareAndSyncSwitches(false /* periodic */, switchDiff);
             vTaskDelay(pdMS_TO_TICKS(500));
           }
@@ -1847,10 +1848,11 @@ void printAllCommandsHelp() {
     "    logsync      : Upload pending logs to Firebase now (alias: synclogs) [NO LCD]\n"
     "  ROM & CLOUD SYNC (COMBINED: STUDENTS + BOOKS + SWITCHES):\n"
     "    rom | upt | clr | clrupt  (inspect | sync | clear+REST | clear+fresh sync)\n"
+    "    nvs update : Compare & sync all 3 Firestore collections, writing only diffs [NO LCD]\n"
     "  PER-COLLECTION (same 4 actions):\n"
-    "    Students : roms | upts | clrs | clrupts\n"
-    "    Books    : romb | uptb | clrb | clruptb\n"
-    "    Switches : romsw | uptsw | clrsw | clruptsw  (aliases: *switch / *switches; auto-syncs 1st/3rd/5th...)\n"
+    "    Students : roms | upts | clrs | clrupts  (auto-syncs every 15s)\n"
+    "    Books    : romb | uptb | clrb | clruptb  (auto-syncs odd cycles: 1st/3rd/5th...)\n"
+    "    Switches : romsw | uptsw | clrsw | clruptsw  (aliases: *switch / *switches; odd cycles)\n"
     "  WI-FI & PORTAL: wifi (status) | portal (launch AP) | clrwifi (reset creds + AP)\n"
     "  Note: Only LED/buzzer/strip tests use LCD. Commands log to Serial & Firestore 'commands-log'.\n"
     "================================================================================\n"
@@ -3519,9 +3521,53 @@ bool seedDefaultSwitchesToCloud() {
   return allOk;
 }
 
-// Applies sorted switch config list into live limitSwitches[] runtime table & configures safe pinMode
+// Compares two switch config lists by docId across every persisted field
+static bool areSwitchListsEqual(const std::vector<SwitchConfigEntry>& a, const std::vector<SwitchConfigEntry>& b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); i++) {
+    const SwitchConfigEntry& lhs = a[i];
+    auto it = std::find_if(b.begin(), b.end(), [&](const SwitchConfigEntry& rhs) { return rhs.docId == lhs.docId; });
+    if (it == b.end()) return false;
+    if (it->id != lhs.id || it->pin != lhs.pin || it->hasInternalPullup != lhs.hasInternalPullup ||
+        it->shelf != lhs.shelf || it->rack != lhs.rack || it->slot != lhs.slot ||
+        it->bookUID != lhs.bookUID || it->active != lhs.active) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Finds a default switch definition from include/shelf_mapping.h by docId (case-insensitive)
+static const SwitchConfigEntry* findDefaultSwitchByDocId(const std::vector<SwitchConfigEntry>& defaults, const String& docId) {
+  for (size_t i = 0; i < defaults.size(); i++) {
+    if (defaults[i].docId == docId) return &defaults[i];
+  }
+  return nullptr;
+}
+
+static bool isPinUsedInList(const std::vector<uint8_t>& usedPins, uint8_t pin) {
+  for (size_t i = 0; i < usedPins.size(); i++) {
+    if (usedPins[i] == pin) return true;
+  }
+  return false;
+}
+
+// Applies sorted switch config list into live limitSwitches[] runtime table,
+// configures safe pinMode, and releases any old GPIO that was moved or removed.
 void applySwitchesFromList(const std::vector<SwitchConfigEntry>& list) {
+  std::vector<uint8_t> oldActivePins;
+  portENTER_CRITICAL(&limitSwMux);
+  size_t oldCount = activeLimitSwitchCount;
+  if (oldCount > MAX_LIMIT_SWITCHES) oldCount = MAX_LIMIT_SWITCHES;
+  for (size_t i = 0; i < oldCount; i++) {
+    if (limitSwitches[i].active) {
+      oldActivePins.push_back(limitSwitches[i].pin);
+    }
+  }
+  portEXIT_CRITICAL(&limitSwMux);
+
   std::vector<SwitchConfigEntry> valid;
+  std::vector<uint8_t> newActivePins;
   for (size_t i = 0; i < list.size() && valid.size() < MAX_LIMIT_SWITCHES; i++) {
     SwitchConfigEntry e = list[i];
     if (!isSafeEsp32SwitchPin(e.pin)) {
@@ -3532,8 +3578,19 @@ void applySwitchesFromList(const std::vector<SwitchConfigEntry>& list) {
       Serial.println(F("'"));
       continue;
     }
-    if (e.pin == 34 || e.pin == 35 || e.pin == 36 || e.pin == 39) {
+    if (isPinUsedInList(newActivePins, e.pin) && e.active) {
+      Serial.print(F("[LIMIT-SW] WARN: Ignoring duplicate active GPIO "));
+      Serial.print(e.pin);
+      Serial.print(F(" on '"));
+      Serial.print(e.docId);
+      Serial.println(F("'"));
+      continue;
+    }
+    if (isInputOnlyNoPullupPin(e.pin)) {
       e.hasInternalPullup = false;
+    }
+    if (e.active) {
+      newActivePins.push_back(e.pin);
     }
     valid.push_back(e);
   }
@@ -3542,6 +3599,17 @@ void applySwitchesFromList(const std::vector<SwitchConfigEntry>& list) {
     if (a.id != b.id) return a.id < b.id;
     return a.docId < b.docId;
   });
+
+  // Release any previously active GPIO that is no longer assigned to an active switch
+  for (size_t i = 0; i < oldActivePins.size(); i++) {
+    uint8_t oldPin = oldActivePins[i];
+    if (!isPinUsedInList(newActivePins, oldPin) && isSafeEsp32SwitchPin(oldPin)) {
+      pinMode(oldPin, INPUT);
+      Serial.print(F("[LIMIT-SW] Released old GPIO "));
+      Serial.print(oldPin);
+      Serial.println(F(" -> INPUT (pin moved or switch disabled/removed)"));
+    }
+  }
 
   for (size_t i = 0; i < valid.size(); i++) {
     if (!valid[i].active) continue;
@@ -3780,27 +3848,78 @@ void refreshBookSwitchMappings() {
   }
 }
 
-// Initializes all book-presence limit switch slots from NVS "switches" (or seeds defaults from shelf_mapping.h)
+// Initializes limit switches at boot by comparing include/shelf_mapping.h (.h) vs NVS "switches":
+//   - NVS empty      : loads .h defaults into runtime WITHOUT writing NVS
+//   - NVS == .h      : loads without writing NVS (zero flash wear)
+//   - NVS != .h      : uses NVS cache (preserves last valid cloud override while offline)
 void initLimitSwitches() {
+  std::vector<SwitchConfigEntry> defaults = getDefaultSwitchEntries();
   std::vector<String> ids = getAllROMSwitchIDs();
-  std::vector<SwitchConfigEntry> loaded;
+  std::vector<SwitchConfigEntry> nvsList;
   for (size_t i = 0; i < ids.size(); i++) {
     SwitchConfigEntry e;
     if (getSwitchFromROM(ids[i].c_str(), e)) {
-      loaded.push_back(e);
+      nvsList.push_back(e);
     }
   }
 
-  if (loaded.empty()) {
-    seedDefaultSwitchesToROM();
-    loaded = getDefaultSwitchEntries();
+  std::vector<SwitchConfigEntry> activeList;
+  if (nvsList.empty()) {
+    Serial.print(F("[SWITCH-ROM] NVS 'switches' is empty. Using "));
+    Serial.print(defaults.size());
+    Serial.println(F(" default switch slot(s) from shelf_mapping.h (no NVS write)."));
+    activeList = defaults;
+  } else if (areSwitchListsEqual(nvsList, defaults)) {
+    Serial.print(F("[SWITCH-ROM] NVS 'switches' matches shelf_mapping.h ("));
+    Serial.print(nvsList.size());
+    Serial.println(F(" slot(s)); loaded without writing NVS."));
+    activeList = nvsList;
   } else {
-    Serial.print(F("[SWITCH-ROM] Loaded "));
-    Serial.print(loaded.size());
-    Serial.println(F(" switch slot(s) from NVS 'switches'."));
+    Serial.println(F("[SWITCH-ROM] NVS 'switches' differs from shelf_mapping.h — using NVS cache:"));
+    for (size_t i = 0; i < nvsList.size(); i++) {
+      const SwitchConfigEntry& nvsEntry = nvsList[i];
+      const SwitchConfigEntry* defEntry = findDefaultSwitchByDocId(defaults, nvsEntry.docId);
+      if (!defEntry) {
+        Serial.print(F("             - "));
+        Serial.print(nvsEntry.docId);
+        Serial.print(F(": NVS-only (GPIO "));
+        Serial.print(nvsEntry.pin);
+        Serial.print(F(", S"));
+        Serial.print(nvsEntry.shelf);
+        Serial.print(F("R"));
+        Serial.print(nvsEntry.rack);
+        Serial.print(F("#"));
+        Serial.print(nvsEntry.slot);
+        Serial.println(F(")"));
+      } else if (nvsEntry.pin != defEntry->pin) {
+        Serial.print(F("             - "));
+        Serial.print(nvsEntry.docId);
+        Serial.print(F(": pin override .h GPIO "));
+        Serial.print(defEntry->pin);
+        Serial.print(F(" -> NVS GPIO "));
+        Serial.println(nvsEntry.pin);
+      } else if (nvsEntry.shelf != defEntry->shelf || nvsEntry.rack != defEntry->rack ||
+                 nvsEntry.slot != defEntry->slot || nvsEntry.bookUID != defEntry->bookUID ||
+                 nvsEntry.active != defEntry->active ||
+                 nvsEntry.hasInternalPullup != defEntry->hasInternalPullup) {
+        Serial.print(F("             - "));
+        Serial.print(nvsEntry.docId);
+        Serial.println(F(": metadata/bookUID/active differs from .h (using NVS)"));
+      }
+    }
+    for (size_t i = 0; i < defaults.size(); i++) {
+      const SwitchConfigEntry& d = defaults[i];
+      auto it = std::find_if(nvsList.begin(), nvsList.end(), [&](const SwitchConfigEntry& n) { return n.docId == d.docId; });
+      if (it == nvsList.end()) {
+        Serial.print(F("             - "));
+        Serial.print(d.docId);
+        Serial.println(F(": present in .h only (omitted in NVS cache)"));
+      }
+    }
+    activeList = nvsList;
   }
 
-  applySwitchesFromList(loaded);
+  applySwitchesFromList(activeList);
 
   Serial.print(F("[BOOT]     Limit Switches initialized ("));
   Serial.print(activeLimitSwitchCount);
@@ -4440,16 +4559,16 @@ void dumpPendingTasks(String& summaryOut) {
     Serial.printf(" | Student: \"%s\" | Timeout in: %lus\n", activeStudentName, rem);
   } else Serial.println(F(" (Idle)"));
 
-  Serial.print(F("    Auto 20s Sync: "));
+  Serial.print(F("    Auto 15s Sync: "));
   if (!sharedInitialSyncDone) Serial.println(F("Waiting for boot sync"));
   else if (systemRestMode) Serial.println(F("PAUSED (REST_MODE)"));
   else if (WiFi.status() != WL_CONNECTED) Serial.println(F("PAUSED (Wi-Fi down)"));
   else if (currentState != WAITING_FOR_STUDENT) Serial.println(F("DEFERRED (Session active)"));
   else {
     unsigned long el = millis() - sharedLastRosterCheckMs;
-    unsigned long rem = (el < 20000UL) ? ((20000UL - el + 999UL) / 1000UL) : 0UL;
+    unsigned long rem = (el < 15000UL) ? ((15000UL - el + 999UL) / 1000UL) : 0UL;
     uint32_t nextC = sharedPeriodicSyncCycle + 1UL;
-    Serial.printf("Cycle #%lu (%s) in %lus\n", (unsigned long)nextC, (nextC % 2UL == 1UL) ? "S+B+SW" : "S+B only", rem);
+    Serial.printf("Cycle #%lu (%s) in %lus\n", (unsigned long)nextC, (nextC % 2UL == 1UL) ? "S+B+SW" : "S only", rem);
   }
   Serial.printf("[2] Flags: Boot=%s Sync(S/B/SW)=%d/%d/%d Clean(S/B/SW)=%d/%d/%d PostRnd=%d Flush=%d LcdNotice=%d\n",
                 sharedInitialSyncDone ? "DONE" : "PEND", triggerSyncStudents, triggerSyncBooks, triggerSyncSwitches,
@@ -4593,7 +4712,9 @@ static bool parseFirestoreActiveField(FirebaseJson& docJson) {
   return true;
 }
 
-// Fetches all paginated documents from a Firestore collection (Core 0 only)
+// Fetches all paginated documents from a Firestore collection (Core 0 only).
+// Hardened: checks bufferOverflow(), empty HTTP body, and setJsonData() result so a bad/truncated
+// response returns false instead of silently returning 0 docs and wiping NVS.
 static bool fetchFirestoreCollectionDocs(const char* collection, const char* logTag, std::vector<String>& outDocJsons) {
   outDocJsons.clear();
   String pageToken = "";
@@ -4602,7 +4723,7 @@ static bool fetchFirestoreCollectionDocs(const char* collection, const char* log
     if (WiFi.status() != WL_CONNECTED || !Firebase.ready()) { firebaseReadyState = false; return false; }
     Serial.printf("[%s] GET Firestore '%s' (Heap: %lu, MaxAlloc: %lu)...\n",
                   logTag, collection, (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMaxAllocHeap());
-    bool ok = Firebase.Firestore.listDocuments(&fbdo, FIREBASE_PROJECT_ID, "", collection, 20, pageToken.c_str(), "", "", false);
+    bool ok = Firebase.Firestore.listDocuments(&fbdo, FIREBASE_PROJECT_ID, "", collection, 10, pageToken.c_str(), "", "", false);
     int code = fbdo.httpCode();
     if (!ok || code != 200) {
       Serial.printf("[%s] Fetch FAILED for '%s'. HTTP: %d | %s\n", logTag, collection, code, fbdo.errorReason().c_str());
@@ -4610,10 +4731,29 @@ static bool fetchFirestoreCollectionDocs(const char* collection, const char* log
       vTaskDelay(pdMS_TO_TICKS(1000));
       return false;
     }
+    if (fbdo.bufferOverflow()) {
+      Serial.printf("[%s] ERROR: Response buffer overflow on '%s' (>12KB page)! Aborting sync to protect NVS.\n",
+                    logTag, collection);
+      fbdo.clear();
+      vTaskDelay(pdMS_TO_TICKS(1000));
+      return false;
+    }
     String payload = fbdo.payload();
+    fbdo.clear();
+    if (payload.length() == 0) {
+      Serial.printf("[%s] ERROR: Empty HTTP 200 body for '%s'! Aborting sync to protect NVS.\n", logTag, collection);
+      vTaskDelay(pdMS_TO_TICKS(1000));
+      return false;
+    }
     Serial.printf("[%s] HTTP 200 (%u bytes). Parsing...\n", logTag, (unsigned)payload.length());
-    FirebaseJson json; json.setJsonData(payload);
-    fbdo.clear(); payload = "";
+    FirebaseJson json;
+    if (!json.setJsonData(payload)) {
+      Serial.printf("[%s] ERROR: JSON parse failed for '%s' (Heap: %lu, MaxAlloc: %lu). Aborting sync to protect NVS.\n",
+                    logTag, collection, (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMaxAllocHeap());
+      vTaskDelay(pdMS_TO_TICKS(1000));
+      return false;
+    }
+    payload = "";
     FirebaseJsonData nt;
     pageToken = (json.get(nt, "nextPageToken") && nt.success) ? nt.stringValue : "";
     pageToken.trim();
@@ -4623,7 +4763,9 @@ static bool fetchFirestoreCollectionDocs(const char* collection, const char* log
       FirebaseJsonArray arr; docsData.getArray(arr);
       for (size_t i = 0; i < arr.size(); i++) {
         FirebaseJsonData item; arr.get(item, i);
-        if (item.success) outDocJsons.push_back(item.stringValue);
+        if (item.success && item.stringValue.length() > 0) {
+          outDocJsons.push_back(item.stringValue);
+        }
       }
     }
   } while (pageToken.length() > 0);
@@ -4649,7 +4791,7 @@ uint8_t parseFirestoreIntField(FirebaseJson& docJson, const char* const* fieldNa
   return defaultVal;
 }
 
-// Periodic (20s) & Boot-Time Student Roster Sync ('student_names' -> NVS 'students')
+// Periodic (15s) & Boot-Time Student Roster Sync ('student_names' -> NVS 'students')
 bool compareAndSyncRoster(bool isBoot, bool &outDiffDetected) {
   outDiffDetected = false;
   if (WiFi.status() != WL_CONNECTED || !Firebase.ready()) return false;
@@ -4662,11 +4804,19 @@ bool compareAndSyncRoster(bool isBoot, bool &outDiffDetected) {
   std::vector<String> rawDocs;
   if (!fetchFirestoreCollectionDocs(FIRESTORE_STUDENTS, "AUTH-SYNC", rawDocs)) return false;
   for (auto& raw : rawDocs) {
-    FirebaseJson docJson; docJson.setJsonData(raw);
+    FirebaseJson docJson;
+    if (!docJson.setJsonData(raw)) {
+      Serial.println(F("[AUTH-SYNC] WARN: Failed to parse a student document; skipping."));
+      continue;
+    }
     String uid = extractFirestoreDocId(docJson);
     FirebaseJsonData nd; docJson.get(nd, "fields/name/stringValue");
     String name = nd.success ? nd.stringValue : ""; name.trim();
     if (uid.length() > 0 && name.length() > 0) cloudList.push_back({uid, name, parseFirestoreActiveField(docJson)});
+  }
+  if (!rawDocs.empty() && cloudList.empty()) {
+    Serial.println(F("[AUTH-SYNC] WARN: Firestore returned docs but 0 valid students parsed. Aborting NVS update to prevent wipe!"));
+    return false;
   }
   bool diff = (romList.size() != cloudList.size());
   if (!diff) {
@@ -4697,7 +4847,7 @@ bool compareAndSyncRoster(bool isBoot, bool &outDiffDetected) {
 
 bool syncStudentsFromCloud() { bool unused = false; return compareAndSyncRoster(true, unused); }
 
-// Periodic (20s) & Boot-Time Book Catalog Sync ('book_names' -> NVS 'books')
+// Odd-Cycle (15s cadence -> 30s) & Boot-Time Book Catalog Sync ('book_names' -> NVS 'books')
 bool compareAndSyncBooks(bool isBoot, bool &outDiffDetected) {
   outDiffDetected = false;
   if (WiFi.status() != WL_CONNECTED || !Firebase.ready()) return false;
@@ -4713,7 +4863,11 @@ bool compareAndSyncBooks(bool isBoot, bool &outDiffDetected) {
   static const char* const rackN[]  = {"rack"};
   static const char* const slotN[]  = {"slot", "switch"};
   for (auto& raw : rawDocs) {
-    FirebaseJson docJson; docJson.setJsonData(raw);
+    FirebaseJson docJson;
+    if (!docJson.setJsonData(raw)) {
+      Serial.println(F("[BOOK-SYNC] WARN: Failed to parse a book document; skipping."));
+      continue;
+    }
     String uid = extractFirestoreDocId(docJson);
     FirebaseJsonData td, nd;
     String title = (docJson.get(td, "fields/title/stringValue") && td.success) ? td.stringValue :
@@ -4726,6 +4880,10 @@ bool compareAndSyncBooks(bool isBoot, bool &outDiffDetected) {
     uint8_t slot  = parseFirestoreIntField(docJson, slotN, 2, 0, slf);
     if (!sf || !rf) Serial.printf("[BOOK-SYNC] WARN: Book %s missing shelf/rack; defaulting to 1.\n", uid.c_str());
     cloudList.push_back({uid, title, shelf, rack, slot, parseFirestoreActiveField(docJson)});
+  }
+  if (!rawDocs.empty() && cloudList.empty()) {
+    Serial.println(F("[BOOK-SYNC] WARN: Firestore returned docs but 0 valid books parsed. Aborting NVS update to prevent wipe!"));
+    return false;
   }
   bool diff = (romList.size() != cloudList.size());
   if (!diff) {
@@ -4759,75 +4917,205 @@ bool compareAndSyncBooks(bool isBoot, bool &outDiffDetected) {
 
 bool syncBooksFromCloud() { bool unused = false; return compareAndSyncBooks(true, unused); }
 
-// Alternate 20s & Boot-Time Switch Connections Sync ('switches_connection' -> NVS 'switches')
+// Odd-Cycle (15s cadence -> 30s) & Boot-Time Switch Connections Sync ('switches_connection' -> NVS 'switches').
+// Uses include/shelf_mapping.h (.h) as the baseline:
+//   - Valid, safe, unique Firestore pin differing from .h -> OVERRIDE with Firestore pin
+//   - Missing / unsafe (e.g. 31) / duplicate Firestore pin -> fall back to .h pin (switch stays alive!)
+//   - Writes to NVS ONLY when the resolved config differs from current NVS (zero needless flash wear).
 bool compareAndSyncSwitches(bool isBoot, bool &outDiffDetected) {
   outDiffDetected = false;
   if (WiFi.status() != WL_CONNECTED || !Firebase.ready()) return false;
+
+  std::vector<SwitchConfigEntry> defaults = getDefaultSwitchEntries();
   std::vector<SwitchConfigEntry> romList, cloudList;
   for (auto& id : getAllROMSwitchIDs()) {
     SwitchConfigEntry e;
     if (getSwitchFromROM(id.c_str(), e)) romList.push_back(e);
   }
+
   std::vector<String> rawDocs;
   if (!fetchFirestoreCollectionDocs(FIRESTORE_SWITCHES, "SWITCH-SYNC", rawDocs)) return false;
-  static const char* const idN[] = {"id", "switchId"};
-  static const char* const pinN[] = {"pin", "gpio"};
-  static const char* const shN[] = {"shelf"}, *rkN[] = {"rack"}, *slN[] = {"slot"};
-  for (auto& raw : rawDocs) {
-    FirebaseJson docJson; docJson.setJsonData(raw);
-    String docId = extractFirestoreDocId(docJson);
-    if (docId.length() == 0) continue;
-    uint8_t derivedId = 0;
-    for (size_t k = 0; k < docId.length(); k++) {
-      if (isdigit((unsigned char)docId[k])) { derivedId = (uint8_t)docId.substring(k).toInt(); break; }
-    }
-    bool idf = false, pinf = false, sf = false, rf = false, slf = false;
-    uint8_t swId = parseFirestoreIntField(docJson, idN, 2, derivedId, idf);
-    uint8_t pin = parseFirestoreIntField(docJson, pinN, 2, 255, pinf);
-    uint8_t shelf = parseFirestoreIntField(docJson, shN, 1, 1, sf);
-    uint8_t rack = parseFirestoreIntField(docJson, rkN, 1, 1, rf);
-    uint8_t slot = parseFirestoreIntField(docJson, slN, 1, 1, slf);
-    if (!pinf || !isSafeEsp32SwitchPin(pin)) {
-      Serial.printf("[SWITCH-SYNC] WARN: Skipping '%s' — missing or unsafe GPIO %u\n", docId.c_str(), pin);
-      continue;
-    }
-    bool hasPullup = !isInputOnlyNoPullupPin(pin);
-    FirebaseJsonData puData, buData;
-    if (docJson.get(puData, "fields/pullup/stringValue") && puData.success) {
-      String pu = puData.stringValue; pu.trim(); pu.toUpperCase();
-      if (pu == "INPUT" || pu == "EXT" || pu == "EXT_10K" || pu == "EXTERNAL") hasPullup = false;
-      else if (pu == "INPUT_PULLUP" || pu == "INTERNAL" || pu == "PULLUP") hasPullup = !isInputOnlyNoPullupPin(pin);
-    }
-    String bookUid = (docJson.get(buData, "fields/bookUID/stringValue") && buData.success) ? buData.stringValue : "";
-    bookUid.trim(); bookUid.toUpperCase();
-    cloudList.push_back({docId, swId > 0 ? swId : (uint8_t)(cloudList.size() + 1), pin, hasPullup, shelf, rack, slot, bookUid, parseFirestoreActiveField(docJson)});
-  }
-  if (cloudList.empty()) {
+
+  if (rawDocs.empty()) {
     seedDefaultSwitchesToCloud();
-    cloudList = getDefaultSwitchEntries();
     if (romList.empty()) {
-      seedDefaultSwitchesToROM();
-      applySwitchesFromList(cloudList);
+      applySwitchesFromList(defaults);
       refreshBookSwitchMappings();
       if (!isBoot) outDiffDetected = true;
     }
     return true;
   }
+
+  struct ParsedCloudSwitch {
+    String docId;
+    uint8_t id;
+    bool hasPinField;
+    uint8_t cloudPin;
+    bool hasPullupField;
+    bool pullupValue;
+    uint8_t shelf;
+    uint8_t rack;
+    uint8_t slot;
+    String bookUID;
+    bool active;
+    const SwitchConfigEntry* def;
+  };
+
+  static const char* const idN[]  = {"id", "switchId"};
+  static const char* const pinN[] = {"pin", "gpio"};
+  static const char* const shN[]  = {"shelf"};
+  static const char* const rkN[]  = {"rack"};
+  static const char* const slN[]  = {"slot"};
+
+  std::vector<ParsedCloudSwitch> parsed;
+  for (auto& raw : rawDocs) {
+    FirebaseJson docJson;
+    if (!docJson.setJsonData(raw)) {
+      Serial.println(F("[SWITCH-SYNC] WARN: Failed to parse a switch document; skipping."));
+      continue;
+    }
+    String docId = extractFirestoreDocId(docJson);
+    if (docId.length() == 0) continue;
+
+    const SwitchConfigEntry* def = findDefaultSwitchByDocId(defaults, docId);
+    uint8_t derivedId = def ? def->id : 0;
+    if (derivedId == 0) {
+      for (size_t k = 0; k < docId.length(); k++) {
+        if (isdigit((unsigned char)docId[k])) { derivedId = (uint8_t)docId.substring(k).toInt(); break; }
+      }
+    }
+
+    bool idf = false, pinf = false, sf = false, rf = false, slf = false;
+    uint8_t swId  = parseFirestoreIntField(docJson, idN,  2, derivedId, idf);
+    uint8_t pin   = parseFirestoreIntField(docJson, pinN, 2, 255, pinf);
+    uint8_t shelf = parseFirestoreIntField(docJson, shN,  1, def ? def->shelf : 1, sf);
+    uint8_t rack  = parseFirestoreIntField(docJson, rkN,  1, def ? def->rack  : 1, rf);
+    uint8_t slot  = parseFirestoreIntField(docJson, slN,  1, def ? def->slot  : 1, slf);
+
+    bool hasPullupField = false;
+    bool pullupValue = true;
+    FirebaseJsonData puData, buData;
+    if (docJson.get(puData, "fields/pullup/stringValue") && puData.success) {
+      String pu = puData.stringValue; pu.trim(); pu.toUpperCase();
+      if (pu == "INPUT" || pu == "EXT" || pu == "EXT_10K" || pu == "EXTERNAL") {
+        hasPullupField = true;
+        pullupValue = false;
+      } else if (pu == "INPUT_PULLUP" || pu == "INTERNAL" || pu == "PULLUP") {
+        hasPullupField = true;
+        pullupValue = true;
+      }
+    }
+
+    String bookUid = (docJson.get(buData, "fields/bookUID/stringValue") && buData.success) ? buData.stringValue : "";
+    bookUid.trim(); bookUid.toUpperCase();
+
+    ParsedCloudSwitch pcs;
+    pcs.docId = docId;
+    pcs.id = (swId > 0) ? swId : (uint8_t)(parsed.size() + 1);
+    pcs.hasPinField = pinf;
+    pcs.cloudPin = pin;
+    pcs.hasPullupField = hasPullupField;
+    pcs.pullupValue = pullupValue;
+    pcs.shelf = shelf;
+    pcs.rack = rack;
+    pcs.slot = slot;
+    pcs.bookUID = bookUid;
+    pcs.active = parseFirestoreActiveField(docJson);
+    pcs.def = def;
+    parsed.push_back(pcs);
+  }
+
+  if (parsed.empty()) {
+    Serial.println(F("[SWITCH-SYNC] WARN: Firestore returned docs but 0 valid switches parsed. Aborting NVS update!"));
+    return false;
+  }
+
+  // Deterministic order by switch ID then docId so pin reservations are predictable
+  std::sort(parsed.begin(), parsed.end(), [](const ParsedCloudSwitch& a, const ParsedCloudSwitch& b) {
+    return a.id != b.id ? a.id < b.id : a.docId < b.docId;
+  });
+
+  std::vector<uint8_t> usedPins;
+  std::vector<bool> accepted(parsed.size(), false);
+
+  auto buildEntry = [](const ParsedCloudSwitch& p, uint8_t finalPin) {
+    bool hasPullup = !isInputOnlyNoPullupPin(finalPin);
+    if (p.hasPullupField) {
+      hasPullup = p.pullupValue && !isInputOnlyNoPullupPin(finalPin);
+    } else if (p.def && finalPin == p.def->pin) {
+      hasPullup = p.def->hasInternalPullup && !isInputOnlyNoPullupPin(finalPin);
+    }
+    SwitchConfigEntry out;
+    out.docId = p.docId;
+    out.id = p.id;
+    out.pin = finalPin;
+    out.hasInternalPullup = hasPullup;
+    out.shelf = p.shelf;
+    out.rack = p.rack;
+    out.slot = p.slot;
+    out.bookUID = p.bookUID;
+    out.active = p.active;
+    return out;
+  };
+
+  // Pass 1: Lock in docs whose Firestore pin already matches their .h default (prevents another doc from stealing it)
+  for (size_t i = 0; i < parsed.size(); i++) {
+    const ParsedCloudSwitch& p = parsed[i];
+    if (!p.def || !p.hasPinField || p.cloudPin != p.def->pin) continue;
+    if (!isSafeEsp32SwitchPin(p.cloudPin) || (p.active && isPinUsedInList(usedPins, p.cloudPin))) continue;
+    accepted[i] = true;
+    if (p.active) usedPins.push_back(p.cloudPin);
+    cloudList.push_back(buildEntry(p, p.cloudPin));
+  }
+
+  // Pass 2: Handle overrides, missing pins, unsafe/duplicate pins, and extra switches (e.g. SW5)
+  for (size_t i = 0; i < parsed.size(); i++) {
+    if (accepted[i]) continue;
+    const ParsedCloudSwitch& p = parsed[i];
+
+    bool cloudPinSafe = p.hasPinField && isSafeEsp32SwitchPin(p.cloudPin);
+    bool cloudPinFree = cloudPinSafe && (!p.active || !isPinUsedInList(usedPins, p.cloudPin));
+
+    if (cloudPinSafe && cloudPinFree) {
+      if (p.def && p.cloudPin != p.def->pin) {
+        Serial.printf("[SWITCH-SYNC] OVERRIDE: %s pin %u (.h) -> %u (Firestore)\n",
+                      p.docId.c_str(), (unsigned)p.def->pin, (unsigned)p.cloudPin);
+      }
+      accepted[i] = true;
+      if (p.active) usedPins.push_back(p.cloudPin);
+      cloudList.push_back(buildEntry(p, p.cloudPin));
+    } else if (p.def && isSafeEsp32SwitchPin(p.def->pin) && (!p.active || !isPinUsedInList(usedPins, p.def->pin))) {
+      if (!p.hasPinField) {
+        Serial.printf("[SWITCH-SYNC] INFO: %s missing 'pin' in Firestore; using .h GPIO %u.\n",
+                      p.docId.c_str(), (unsigned)p.def->pin);
+      } else if (!cloudPinSafe) {
+        Serial.printf("[SWITCH-SYNC] WARN: %s has unsafe/invalid Firestore GPIO %u; falling back to .h GPIO %u.\n",
+                      p.docId.c_str(), (unsigned)p.cloudPin, (unsigned)p.def->pin);
+      } else {
+        Serial.printf("[SWITCH-SYNC] WARN: %s has duplicate Firestore GPIO %u; falling back to .h GPIO %u.\n",
+                      p.docId.c_str(), (unsigned)p.cloudPin, (unsigned)p.def->pin);
+      }
+      accepted[i] = true;
+      if (p.active) usedPins.push_back(p.def->pin);
+      cloudList.push_back(buildEntry(p, p.def->pin));
+    } else {
+      Serial.printf("[SWITCH-SYNC] WARN: Skipping '%s' — missing/unsafe/duplicate GPIO %u (no free .h fallback).\n",
+                    p.docId.c_str(), (unsigned)p.cloudPin);
+    }
+  }
+
+  if (cloudList.empty()) {
+    Serial.println(F("[SWITCH-SYNC] WARN: All Firestore switch docs were invalid/skipped. Retaining existing NVS/runtime config."));
+    return false;
+  }
+
   std::sort(cloudList.begin(), cloudList.end(), [](const SwitchConfigEntry& a, const SwitchConfigEntry& b) {
     return a.id != b.id ? a.id < b.id : a.docId < b.docId;
   });
-  bool diff = (romList.size() != cloudList.size());
-  if (!diff) {
-    for (auto& c : cloudList) {
-      auto it = std::find_if(romList.begin(), romList.end(), [&](const SwitchConfigEntry& r) { return r.docId == c.docId; });
-      if (it == romList.end() || it->id != c.id || it->pin != c.pin || it->hasInternalPullup != c.hasInternalPullup ||
-          it->shelf != c.shelf || it->rack != c.rack || it->slot != c.slot || it->bookUID != c.bookUID || it->active != c.active) {
-        diff = true; break;
-      }
-    }
-  }
-  if (diff) {
-    Serial.printf("[SWITCH-SYNC] Diff detected (ROM:%u -> Cloud:%u). Updating 'switches'...\n", (unsigned)romList.size(), (unsigned)cloudList.size());
+
+  if (!areSwitchListsEqual(romList, cloudList)) {
+    Serial.printf("[SWITCH-SYNC] Diff detected (NVS:%u -> Resolved:%u). Writing 'switches' to NVS...\n",
+                  (unsigned)romList.size(), (unsigned)cloudList.size());
     xSemaphoreTake(nvsMutex, portMAX_DELAY);
     switchPrefs.clear();
     String idx = "";
@@ -4835,9 +5123,11 @@ bool compareAndSyncSwitches(bool isBoot, bool &outDiffDetected) {
       switchPrefs.putString(e.docId.c_str(), formatSwitchNVSValue(e));
       if (idx.length() > 0) idx += ",";
       idx += e.docId;
-      Serial.printf("[SWITCH-SYNC] Cached: %s [GPIO %u %s | S%u R%u Slot %u | Active:%s]\n",
+      Serial.printf("[SWITCH-SYNC] Cached: %s [GPIO %u %s | S%u R%u Slot %u | Book:%s | Active:%s]\n",
                     e.docId.c_str(), e.pin, e.hasInternalPullup ? "PULLUP" : "INPUT+10k",
-                    e.shelf, e.rack, e.slot, e.active ? "true" : "false");
+                    e.shelf, e.rack, e.slot,
+                    e.bookUID.length() ? e.bookUID.c_str() : "(auto)",
+                    e.active ? "true" : "false");
     }
     switchPrefs.putString("__uids__", idx);
     xSemaphoreGive(nvsMutex);
@@ -4845,7 +5135,7 @@ bool compareAndSyncSwitches(bool isBoot, bool &outDiffDetected) {
     refreshBookSwitchMappings();
     if (!isBoot) { outDiffDetected = true; Serial.println(F("[SWITCH-SYNC] Switch connections hot-reloaded in NVS.")); }
   } else {
-    Serial.println(F("[SWITCH-SYNC] Switch check: ROM cache matches Firestore. No changes."));
+    Serial.println(F("[SWITCH-SYNC] Switch check: NVS cache matches resolved config (no NVS write)."));
   }
   return true;
 }
@@ -6279,7 +6569,8 @@ void setup() {
   Serial.println(F("           - 'logsync'      : Manually sync & upload pending logs to Firebase [NO LCD]"));
   Serial.println(F("           Combined (All 3):"));
   Serial.println(F("           - 'rom'     : Inspect all persistent ROM (students, books, switches, logs & RAM)"));
-  Serial.println(F("           - 'upt'     : Force immediate on-demand Firestore sync of all 3"));
+  Serial.println(F("           - 'upt'        : Force immediate on-demand Firestore sync of all 3"));
+  Serial.println(F("           - 'nvs update' : Compare & sync all 3 Firestore collections, writing only diffs [NO LCD]"));
   Serial.println(F("           - 'clr'     : Clear all ROM data and enter REST mode"));
   Serial.println(F("           - 'clrupt'  : Clear all ROM and fresh sync all 3 from Firestore"));
   Serial.println(F("           Students Only:"));
@@ -6292,7 +6583,7 @@ void setup() {
   Serial.println(F("           - 'uptb'    : Force immediate Firestore sync of 'book_names'"));
   Serial.println(F("           - 'clrb'    : Clear book catalog from persistent ROM"));
   Serial.println(F("           - 'clruptb' : Clear book ROM and fresh sync from Firestore"));
-  Serial.println(F("           Switches Only ('switches_connection', auto-syncs every 2nd cycle):"));
+  Serial.println(F("           Switches Only ('switches_connection', odd 15s auto-sync cycles):"));
   Serial.println(F("           - 'romsw'   : Inspect switch connections ROM cache only"));
   Serial.println(F("           - 'uptsw'   : Force immediate Firestore sync of 'switches_connection'"));
   Serial.println(F("           - 'clrsw'   : Clear switch connections from persistent ROM"));
@@ -6371,17 +6662,21 @@ void checkSerialCommands() {
           serialOutput = "[ROM-SWITCHES] Switch connections ROM dump executed: displayed all cached SW* IDs, GPIOs, pull-up modes, shelf/rack/slot, pinned bookUID, and active/disabled statuses.";
 
         // 2. On-Demand Firestore Synchronization Commands
-        } else if (normCmd == "upt") {
+        } else if (normCmd == "upt" || normCmd == "nvsupdate") {
+          bool isNvsUpdate = (normCmd == "nvsupdate");
+          const char* cmdLabel = isNvsUpdate ? "nvs update" : "upt";
           systemRestMode = false;
-          Serial.println(F("[SERIAL]   Manual sync 'upt' (students, books & switches) received! Dispatching..."));
+          Serial.print(F("[SERIAL]   Manual sync '"));
+          Serial.print(cmdLabel);
+          Serial.println(F("' (compare & write diffs for students, books & switches) received! Dispatching..."));
           if (WiFi.status() != WL_CONNECTED) {
             Serial.println(F("[WARN]     Wi-Fi currently disconnected. Sync will execute upon reconnect."));
           }
           triggerSyncStudents = true;
           triggerSyncBooks = true;
           triggerSyncSwitches = true;
-          actionSummary = "Triggered immediate on-demand manual synchronization of students, books & switches_connection from Firestore.";
-          serialOutput = "[SERIAL] Manual sync 'upt' (students, books & switches) received! Dispatching background cloud sync on Core 0.";
+          actionSummary = String("Triggered immediate compare & diff-sync of student_names, book_names & switches_connection from Firestore into NVS (command: '") + cmdLabel + "'; writes only changed collections, no LCD).";
+          serialOutput = String("[SERIAL] Manual sync '") + cmdLabel + "' (students, books & switches; diff-only NVS writes) dispatched to Core 0.";
           execStatus = "TRIGGERED";
         } else if (normCmd == "upts") {
           systemRestMode = false;
