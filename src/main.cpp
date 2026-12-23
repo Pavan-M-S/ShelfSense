@@ -214,6 +214,10 @@ inline esp_err_t esp_task_wdt_init(uint32_t timeout_sec, bool panic) {
 // Session & Return Placement Timeout Configuration
 #define SESSION_TIMEOUT_MS         18000   // 18-second non-blocking inactivity window for book scanning
 #define BOOK_PLACEMENT_TIMEOUT_MS  18000   // 18-second waiting window to physically keep book on shelf/rack switch
+#define WRONG_SHELF_ALERT_ON_MS    220     // Full alert ON pulse (buzzer + red LED + all-60-LED red flash)
+#define WRONG_SHELF_ALERT_OFF_MS   160     // Full alert OFF gap (target book slot green guide stays visible)
+#define WRONG_SHELF_LCD_TOGGLE_MS  1500    // Alternate wrong-spot notice & move-to guidance on 16x2 LCD
+#define WRONG_SHELF_SERIAL_LOG_MS  2000    // Periodic Serial Monitor reminder while wrong-shelf alarm is active
 
 // Baud Rate for USB Serial Debugging
 #define SERIAL_BAUD         115200
@@ -380,7 +384,7 @@ portMUX_TYPE limitSwMux = portMUX_INITIALIZER_UNLOCKED;
 struct FirestoreLogEvent {
   char docId[32];             // Formatted Document ID without spaces or colons: "YYYY-MM-DD_HHMMSS"
   char collectionPath[44];    // Target Firestore subcollection (anonymous / successful / unsuccessful)
-  char eventType[28];         // STUDENT_SCAN_SUCCESS, BOOK_RETURNED, BOOK_NOT_RETURNED, BOOK_PROCESSED, WRONG_TAG_ORDER, SECURITY_ALERT, SESSION_TIMEOUT
+  char eventType[28];         // STUDENT_SCAN_SUCCESS, BOOK_RETURNED, BOOK_WRONG_SHELF, BOOK_NOT_RETURNED, BOOK_PROCESSED, WRONG_TAG_ORDER, SECURITY_ALERT, SESSION_TIMEOUT
   char category[16];          // "successful", "unsuccessful", or "anonymous"
   char action[64];            // Human-readable summary of what occurred (e.g. "Student Scan Successful")
   char studentName[128];      // Authenticated student name (supports full names up to 127 chars)
@@ -392,7 +396,7 @@ struct FirestoreLogEvent {
   char bookScanStatus[24];    // "SUCCESS", "WAITING", "SUSPENDED", "UNRECOGNIZED", "WRONG_ORDER", "TIMEOUT", "N/A"
   uint8_t shelf;              // Physical shelf location
   uint8_t rack;               // Physical rack location
-  char returnStatus[32];      // "RETURNED_SWITCH_ACTIVE", "NOT_RETURNED_TIMEOUT", "GUIDANCE_ONLY_NO_SWITCH", "WAITING_BOOK_SCAN", "FAILED"
+  char returnStatus[32];      // "RETURNED_SWITCH_ACTIVE", "WRONG_SHELF_PLACED", "NOT_RETURNED_TIMEOUT", "GUIDANCE_ONLY_NO_SWITCH", "WAITING_BOOK_SCAN", "FAILED"
   char switchInfo[64];        // Mapped/triggered switch info (e.g. "SW#1 (GPIO32 S1R1#1) -> PRESENT")
   char timestamp[25];         // Processed timestamp "YYYY-MM-DD HH:MM:SS"
   char statusNote[192];       // Detailed diagnostic explanation
@@ -551,7 +555,8 @@ const char* resolveLogCollection(const char* explicitCol, const char* eventType)
         strcmp(eventType, "BOOK_PROCESSED") == 0) {
       return FIRESTORE_COL_SUCCESSFUL;
     }
-    if (strcmp(eventType, "BOOK_NOT_RETURNED") == 0) {
+    if (strcmp(eventType, "BOOK_NOT_RETURNED") == 0 ||
+        strcmp(eventType, "BOOK_WRONG_SHELF") == 0) {
       return FIRESTORE_COL_UNSUCCESSFUL;
     }
   }
@@ -1714,6 +1719,45 @@ static void renderBookSlotWithGradient(int zoneIndex, uint8_t slot, uint32_t boo
       if (level < 2) level = 2;
       if (level > 24) level = 24;
       strip.setPixelColor(i, strip.Color((uint8_t)level, (uint8_t)level, (uint8_t)level));
+    }
+  }
+  strip.show();
+}
+
+// Renders full-strip blinking RED alert when a book is placed on a wrong switch.
+// ON phase : all 60 LEDs calibrated RED (unmistakable full alert).
+// OFF phase: only the correct target slot's 3 LEDs (or target zone) shine GREEN as a placement guide.
+static void renderWrongShelfAlertStrip(bool redOn, int targetZoneIndex, uint8_t targetSlot) {
+  if (redOn) {
+    uint32_t alertRed = stripColor(255, 0, 0);
+    for (uint16_t i = 0; i < NUM_LEDS; i++) {
+      strip.setPixelColor(i, alertRed);
+    }
+    activeLedZone = targetZoneIndex;
+    strip.show();
+    return;
+  }
+
+  strip.clear();
+  if (targetZoneIndex >= 0 && targetZoneIndex < (int)NUM_SHELF_ZONES) {
+    activeLedZone = targetZoneIndex;
+    uint16_t zStart = shelfZones[targetZoneIndex].startLed;
+    uint16_t zEnd   = shelfZones[targetZoneIndex].endLed;
+    if (zEnd >= NUM_LEDS) zEnd = NUM_LEDS - 1;
+    int offset = getSlotLedOffset(targetSlot);
+    uint32_t guideGreen = stripColor(0, 255, 0);
+
+    if (offset >= 0) {
+      uint16_t slotStart = zStart + (uint16_t)offset;
+      uint16_t slotEnd   = slotStart + (uint16_t)(BOOK_SLOT_LED_COUNT - 1);
+      if (slotEnd > zEnd) slotEnd = zEnd;
+      for (uint16_t i = slotStart; i <= slotEnd; i++) {
+        strip.setPixelColor(i, guideGreen);
+      }
+    } else {
+      for (uint16_t i = zStart; i <= zEnd; i++) {
+        strip.setPixelColor(i, guideGreen);
+      }
     }
   }
   strip.show();
@@ -5033,19 +5077,60 @@ void handleBookScan(const char* uid) {
 
     // Snapshot pre-scan states of all switches (before student places book, target switch is OFF/EMPTY)
     bool initialAllPresent[MAX_LIMIT_SWITCHES] = {false};
-    bool wrongSwitchWarned[MAX_LIMIT_SWITCHES] = {false};
+    bool wrongSwitchLogged[MAX_LIMIT_SWITCHES] = {false};
     bool sawEmptyForTarget[MAX_LIMIT_SWITCHES] = {false};
     bool isTargetSwitch[MAX_LIMIT_SWITCHES]    = {false};
+    LimitSwitchSlot snapSlots[MAX_LIMIT_SWITCHES];
+    memset(snapSlots, 0, sizeof(snapSlots));
+
+    portENTER_CRITICAL(&limitSwMux);
+    swCount = activeLimitSwitchCount;
+    if (swCount > MAX_LIMIT_SWITCHES) swCount = MAX_LIMIT_SWITCHES;
+    for (size_t i = 0; i < swCount; i++) {
+      snapSlots[i] = limitSwitches[i];
+    }
+    portEXIT_CRITICAL(&limitSwMux);
 
     for (size_t i = 0; i < swCount; i++) {
-      if (!limitSwitches[i].active) continue;
-      bool rawActive = (digitalRead(limitSwitches[i].pin) == LIMIT_SW_ACTIVE_STATE);
+      if (!snapSlots[i].active || snapSlots[i].pin > 39) continue;
+      bool rawActive = (digitalRead(snapSlots[i].pin) == LIMIT_SW_ACTIVE_STATE);
       initialAllPresent[i] = rawActive;
       portENTER_CRITICAL(&limitSwMux);
-      limitSwitches[i].rawState = rawActive;
-      limitSwitches[i].present = rawActive;
-      limitSwitches[i].lastChangeMs = millis();
+      if (i < activeLimitSwitchCount && limitSwitches[i].active && limitSwitches[i].pin == snapSlots[i].pin) {
+        limitSwitches[i].rawState = rawActive;
+        limitSwitches[i].present = rawActive;
+        limitSwitches[i].lastChangeMs = millis();
+      }
       portEXIT_CRITICAL(&limitSwMux);
+    }
+
+    char expectedTargetLabel[48];
+    char expectedShortLabel[32];
+    char moveToLcdLine[24];
+    if (!hasTargetSwitches) {
+      snprintf(expectedTargetLabel, sizeof(expectedTargetLabel), "Shelf %u, Rack %u (unwired)",
+               (unsigned int)foundBook.shelf, (unsigned int)foundBook.rack);
+      snprintf(expectedShortLabel, sizeof(expectedShortLabel), "S%u R%u (no SW)",
+               (unsigned int)foundBook.shelf, (unsigned int)foundBook.rack);
+      snprintf(moveToLcdLine, sizeof(moveToLcdLine), "Move To S%u R%u   ",
+               (unsigned int)foundBook.shelf, (unsigned int)foundBook.rack);
+    } else if (targetSwCount == 1 && targetSwIndices[0] >= 0 && (size_t)targetSwIndices[0] < swCount) {
+      const LimitSwitchSlot& tSw = snapSlots[targetSwIndices[0]];
+      snprintf(expectedTargetLabel, sizeof(expectedTargetLabel), "SW#%u (S%u R%u Slot %u)",
+               (unsigned int)tSw.id, (unsigned int)tSw.shelf,
+               (unsigned int)tSw.rack, (unsigned int)tSw.slot);
+      snprintf(expectedShortLabel, sizeof(expectedShortLabel), "SW#%u (S%uR%u#%u)",
+               (unsigned int)tSw.id, (unsigned int)tSw.shelf,
+               (unsigned int)tSw.rack, (unsigned int)tSw.slot);
+      snprintf(moveToLcdLine, sizeof(moveToLcdLine), "Move To S%u R%u#%u ",
+               (unsigned int)tSw.shelf, (unsigned int)tSw.rack, (unsigned int)tSw.slot);
+    } else {
+      snprintf(expectedTargetLabel, sizeof(expectedTargetLabel), "Shelf %u, Rack %u",
+               (unsigned int)foundBook.shelf, (unsigned int)foundBook.rack);
+      snprintf(expectedShortLabel, sizeof(expectedShortLabel), "S%u R%u",
+               (unsigned int)foundBook.shelf, (unsigned int)foundBook.rack);
+      snprintf(moveToLcdLine, sizeof(moveToLcdLine), "Move To S%u R%u   ",
+               (unsigned int)foundBook.shelf, (unsigned int)foundBook.rack);
     }
 
     if (!hasTargetSwitches) {
@@ -5060,20 +5145,21 @@ void handleBookScan(const char* uid) {
     } else {
       for (size_t k = 0; k < targetSwCount; k++) {
         int swIdx = targetSwIndices[k];
+        if (swIdx < 0 || (size_t)swIdx >= swCount || (size_t)swIdx >= MAX_LIMIT_SWITCHES) continue;
         isTargetSwitch[swIdx] = true;
         sawEmptyForTarget[k] = !initialAllPresent[swIdx];
         Serial.print(F("[RETURN]   Waiting 18s on "));
         Serial.print(exactBookMatch ? F("mapped ") : F("rack "));
         Serial.print(F("SW#"));
-        Serial.print(limitSwitches[swIdx].id);
+        Serial.print(snapSlots[swIdx].id);
         Serial.print(F(" (GPIO"));
-        Serial.print(limitSwitches[swIdx].pin);
+        Serial.print(snapSlots[swIdx].pin);
         Serial.print(F(" | S"));
-        Serial.print(limitSwitches[swIdx].shelf);
+        Serial.print(snapSlots[swIdx].shelf);
         Serial.print(F(" R"));
-        Serial.print(limitSwitches[swIdx].rack);
+        Serial.print(snapSlots[swIdx].rack);
         Serial.print(F(" Slot"));
-        Serial.print(limitSwitches[swIdx].slot);
+        Serial.print(snapSlots[swIdx].slot);
         Serial.print(F(") | Pre-scan: "));
         Serial.println(initialAllPresent[swIdx]
                            ? F("PRESENT (already active; waiting release & fresh placement)")
@@ -5081,7 +5167,31 @@ void handleBookScan(const char* uid) {
       }
     }
 
-    // Wait up to BOOK_PLACEMENT_TIMEOUT_MS (18s) while guiding on LCD + non-blocking title scroll + clear placement prompt
+    Serial.println(F("[RETURN]   Pre-scan switch snapshot:"));
+    for (size_t i = 0; i < swCount; i++) {
+      if (!snapSlots[i].active) continue;
+      Serial.print(F("           - SW#"));
+      Serial.print(snapSlots[i].id);
+      Serial.print(F(" (GPIO"));
+      Serial.print(snapSlots[i].pin);
+      Serial.print(F(" | S"));
+      Serial.print(snapSlots[i].shelf);
+      Serial.print(F(" R"));
+      Serial.print(snapSlots[i].rack);
+      Serial.print(F(" Slot "));
+      Serial.print(snapSlots[i].slot);
+      Serial.print(F("): "));
+      Serial.print(initialAllPresent[i] ? F("PRESENT") : F("EMPTY"));
+      if (isTargetSwitch[i]) {
+        Serial.print(F("  <-- TARGET"));
+      }
+      Serial.println();
+    }
+
+    // Wait up to BOOK_PLACEMENT_TIMEOUT_MS (18s) while guiding on LCD + non-blocking title scroll.
+    // If the student presses a WRONG switch, sound full alert (buzzer + red LED + blinking red LED strip
+    // + LCD wrong-spot notice) and log immediately to 'library_logs/records/unsuccessful', continuing
+    // the alarm until the book is placed on the correct target switch (when target switch is wired).
     unsigned long waitStart = millis();
     unsigned long lastTitleScrollStepMs = waitStart;
     unsigned long lastStripAnimMs = waitStart;
@@ -5106,8 +5216,22 @@ void handleBookScan(const char* uid) {
 
     bool bookPlaced = false;
     int placedSwitchIdx = -1;
+    LimitSwitchSlot placedSwCopy;
+    memset(&placedSwCopy, 0, sizeof(placedSwCopy));
 
-    while ((millis() - waitStart) < BOOK_PLACEMENT_TIMEOUT_MS) {
+    bool wrongShelfAlertActive = false;
+    bool wrongAlertPhaseOn = false;
+    unsigned long wrongAlertPhaseChangeMs = 0;
+    unsigned long lastWrongLcdToggleMs = 0;
+    unsigned long lastWrongSerialReminderMs = 0;
+    unsigned long wrongAlertStartMs = 0;
+    int wrongLcdPage = -1;
+    int wrongSwitchHits = 0;
+    LimitSwitchSlot activeWrongSwCopy;
+    memset(&activeWrongSwCopy, 0, sizeof(activeWrongSwCopy));
+
+    while (((millis() - waitStart) < BOOK_PLACEMENT_TIMEOUT_MS) ||
+           (wrongShelfAlertActive && hasTargetSwitches)) {
       unsigned long nowMs = millis();
       lastUserActivityTime = nowMs;
 
@@ -5117,19 +5241,22 @@ void handleBookScan(const char* uid) {
       handleWiFiProvisioning();
       checkSerialCommands();
 
-      // Check immediately if any target switch became active (book placed!)
+      // Check immediately if any target switch became active (book placed in CORRECT spot!)
       if (hasTargetSwitches) {
-        size_t liveSwCount = 0;
-        portENTER_CRITICAL(&limitSwMux);
-        liveSwCount = activeLimitSwitchCount;
-        portEXIT_CRITICAL(&limitSwMux);
         for (size_t k = 0; k < targetSwCount; k++) {
           int swIdx = targetSwIndices[k];
-          if (swIdx < 0 || (size_t)swIdx >= liveSwCount || (size_t)swIdx >= MAX_LIMIT_SWITCHES) continue;
+          if (swIdx < 0 || (size_t)swIdx >= MAX_LIMIT_SWITCHES) continue;
+          bool validSlot = false;
           bool isNowPresent = false;
+          LimitSwitchSlot candidateCopy;
           portENTER_CRITICAL(&limitSwMux);
-          isNowPresent = limitSwitches[swIdx].present;
+          if ((size_t)swIdx < activeLimitSwitchCount && limitSwitches[swIdx].active) {
+            validSlot = true;
+            isNowPresent = limitSwitches[swIdx].present;
+            candidateCopy = limitSwitches[swIdx];
+          }
           portEXIT_CRITICAL(&limitSwMux);
+          if (!validSlot) continue;
 
           if (!isNowPresent) {
             sawEmptyForTarget[k] = true;
@@ -5137,6 +5264,7 @@ void handleBookScan(const char* uid) {
           if (isNowPresent && sawEmptyForTarget[k]) {
             bookPlaced = true;
             placedSwitchIdx = swIdx;
+            placedSwCopy = candidateCopy;
             break;
           }
         }
@@ -5145,112 +5273,296 @@ void handleBookScan(const char* uid) {
         }
       }
 
-      // Warn in Serial/Dashboard if patron places the book on a switch belonging to another shelf/rack
+      // Check for placement on a WRONG switch -> trigger immediate Firestore 'unsuccessful' log + full alert!
       for (size_t i = 0; i < swCount; i++) {
-        if (!limitSwitches[i].active || isTargetSwitch[i] || wrongSwitchWarned[i]) continue;
+        if (isTargetSwitch[i] || wrongSwitchLogged[i]) continue;
+        bool isOtherActive = false;
         bool nowOther = false;
+        LimitSwitchSlot otherSwCopy;
         portENTER_CRITICAL(&limitSwMux);
-        nowOther = limitSwitches[i].present;
-        portEXIT_CRITICAL(&limitSwMux);
-        if (!initialAllPresent[i] && nowOther) {
-          wrongSwitchWarned[i] = true;
-          Serial.print(F("[WARN]     Book placed on WRONG switch SW#"));
-          Serial.print(limitSwitches[i].id);
-          Serial.print(F(" (S"));
-          Serial.print(limitSwitches[i].shelf);
-          Serial.print(F(" R"));
-          Serial.print(limitSwitches[i].rack);
-          Serial.print(F(") instead of S"));
-          Serial.print(foundBook.shelf);
-          Serial.print(F(" R"));
-          Serial.println(foundBook.rack);
-          char wMsg[96];
-          snprintf(wMsg, sizeof(wMsg), "Wrong slot pressed: SW#%u (S%uR%u), expected S%uR%u",
-                   (unsigned int)limitSwitches[i].id, (unsigned int)limitSwitches[i].shelf,
-                   (unsigned int)limitSwitches[i].rack, (unsigned int)foundBook.shelf, (unsigned int)foundBook.rack);
-          addDashboardLog("SENSOR", "WRONG-SLOT", wMsg);
+        if (i < activeLimitSwitchCount && limitSwitches[i].active) {
+          isOtherActive = true;
+          nowOther = limitSwitches[i].present;
+          otherSwCopy = limitSwitches[i];
         }
+        portEXIT_CRITICAL(&limitSwMux);
+
+        if (!isOtherActive || initialAllPresent[i] || !nowOther) continue;
+
+        wrongSwitchLogged[i] = true;
+        wrongSwitchHits++;
+        activeWrongSwCopy = otherSwCopy;
+
+        bool firstWrongAlert = !wrongShelfAlertActive;
+        wrongShelfAlertActive = true;
+        if (firstWrongAlert) {
+          wrongAlertStartMs = nowMs;
+          wrongAlertPhaseOn = true;
+          wrongAlertPhaseChangeMs = nowMs;
+          lastWrongLcdToggleMs = nowMs;
+          lastWrongSerialReminderMs = nowMs;
+          wrongLcdPage = 0;
+
+          // Display wrong-spot warning on LCD before energizing buzzer to avoid I2C brownout flicker
+          const char* row1 = "Book Placed In  ";
+          const char* row2 = "  Wrong Spot!   ";
+          strncpy(lastLcdLine1, row1, sizeof(lastLcdLine1) - 1);
+          lastLcdLine1[sizeof(lastLcdLine1) - 1] = '\0';
+          strncpy(lastLcdLine2, row2, sizeof(lastLcdLine2) - 1);
+          lastLcdLine2[sizeof(lastLcdLine2) - 1] = '\0';
+          lcdWriteScreen16x2(row1, row2);
+          lcd.backlight();
+          delay(25);
+
+          digitalWrite(GREEN_LED_PIN, LOW);
+          renderWrongShelfAlertStrip(true, targetZoneIndex, targetSlot);
+          digitalWrite(RED_LED_PIN, HIGH);
+          digitalWrite(BUZZER_PIN, HIGH);
+        } else {
+          // Another distinct wrong switch pressed during active alarm: refresh page 1 immediately on next tick
+          lastWrongLcdToggleMs = nowMs;
+          wrongLcdPage = 1;
+          char row2Buf[24];
+          snprintf(row2Buf, sizeof(row2Buf), "SW#%u Is Wrong!  ", (unsigned int)otherSwCopy.id);
+          strncpy(lastLcdLine1, moveToLcdLine, sizeof(lastLcdLine1) - 1);
+          lastLcdLine1[sizeof(lastLcdLine1) - 1] = '\0';
+          strncpy(lastLcdLine2, row2Buf, sizeof(lastLcdLine2) - 1);
+          lastLcdLine2[sizeof(lastLcdLine2) - 1] = '\0';
+          lcdWriteScreen16x2(moveToLcdLine, row2Buf);
+          lcd.backlight();
+        }
+
+        Serial.println(F("==================================================="));
+        Serial.println(F("[ALERT]    WRONG SHELF / WRONG SLOT DETECTED!"));
+        Serial.print(F("           Student       : "));
+        Serial.print(activeStudentName);
+        Serial.print(F(" (UID: "));
+        Serial.print(activeStudentUID);
+        Serial.println(F(")"));
+        Serial.print(F("           Book          : \""));
+        Serial.print(foundBook.title);
+        Serial.print(F("\" (UID: "));
+        Serial.print(uid);
+        Serial.println(F(")"));
+        Serial.print(F("           Wrong Switch  : SW#"));
+        Serial.print(otherSwCopy.id);
+        Serial.print(F(" (GPIO"));
+        Serial.print(otherSwCopy.pin);
+        Serial.print(F(" | Shelf "));
+        Serial.print(otherSwCopy.shelf);
+        Serial.print(F(", Rack "));
+        Serial.print(otherSwCopy.rack);
+        Serial.print(F(", Slot "));
+        Serial.print(otherSwCopy.slot);
+        Serial.println(F(")"));
+        Serial.print(F("           Expected Spot : "));
+        Serial.println(expectedTargetLabel);
+        Serial.println(F("           Alarm Action  : Buzzer + Red LED + All-Strip RED Blink ACTIVE"));
+        Serial.println(hasTargetSwitches
+                           ? F("           Alarm Mode    : Continues until book is placed in CORRECT spot!")
+                           : F("           Alarm Mode    : Active until 18s guidance window ends (no target switch wired)."));
+        Serial.println(F("           Cloud Sync    : Immediately queuing to 'library_logs/records/unsuccessful'"));
+        Serial.println(F("==================================================="));
+
+        char wrongNote[192];
+        snprintf(wrongNote, sizeof(wrongNote),
+                 "Student \"%.28s\" placed \"%.32s\" on WRONG SW#%u (S%uR%u#%u) vs %.28s. Alarm active until fixed.",
+                 activeStudentName, foundBook.title,
+                 (unsigned int)otherSwCopy.id,
+                 (unsigned int)otherSwCopy.shelf,
+                 (unsigned int)otherSwCopy.rack,
+                 (unsigned int)otherSwCopy.slot,
+                 expectedTargetLabel);
+        char wrongSwInfo[64];
+        snprintf(wrongSwInfo, sizeof(wrongSwInfo),
+                 "SW#%u (S%uR%u#%u) WRONG | Exp: %.24s",
+                 (unsigned int)otherSwCopy.id,
+                 (unsigned int)otherSwCopy.shelf,
+                 (unsigned int)otherSwCopy.rack,
+                 (unsigned int)otherSwCopy.slot,
+                 expectedShortLabel);
+
+        // Immediately dispatch to Firestore 'library_logs/records/unsuccessful' (Core 0 uploads right away)
+        queueFirestoreLog("BOOK_WRONG_SHELF",
+                          activeStudentName,
+                          activeStudentUID,
+                          activeLoginTime,
+                          foundBook.title,
+                          uid,
+                          foundBook.shelf,
+                          foundBook.rack,
+                          wrongNote,
+                          FIRESTORE_COL_UNSUCCESSFUL,
+                          "Book Placed in Wrong Shelf",
+                          "SUCCESS",
+                          "SUCCESS",
+                          "WRONG_SHELF_PLACED",
+                          wrongSwInfo);
+
+        char wMsg[128];
+        snprintf(wMsg, sizeof(wMsg),
+                 "Wrong slot pressed: SW#%u (S%uR%u#%u), expected %.36s -> logged unsuccessful",
+                 (unsigned int)otherSwCopy.id,
+                 (unsigned int)otherSwCopy.shelf,
+                 (unsigned int)otherSwCopy.rack,
+                 (unsigned int)otherSwCopy.slot,
+                 expectedTargetLabel);
+        addDashboardLog("ERROR", "WRONG-SLOT", wMsg);
       }
 
-      // Non-blocking LCD title scroll -> then alternate "Plz Put Book In / Given Place XXs" & "Shelf:X Rack:Y / Put Book (XXs)"
-      if (!titlePhaseDone) {
-        if (totalScrollSteps == 0) {
-          if (nowMs >= titlePauseEndMs) {
-            titlePhaseDone = true;
-          }
-        } else {
-          if (scrollStep == 0) {
-            if (nowMs >= titlePauseEndMs) {
-              scrollStep = 1;
-              lastTitleScrollStepMs = nowMs;
-              char frame[17];
-              strncpy(frame, foundBook.title + scrollStep, 16);
-              frame[16] = '\0';
-              lcdWriteRowPadded(0, frame);
-              if (scrollStep == totalScrollSteps) {
-                titleFinalHoldStarted = true;
-                titlePauseEndMs = nowMs + 500;
-              }
-            }
-          } else if (scrollStep < totalScrollSteps) {
-            if (nowMs - lastTitleScrollStepMs >= (unsigned long)scrollSpeedMs) {
-              lastTitleScrollStepMs = nowMs;
-              scrollStep++;
-              char frame[17];
-              strncpy(frame, foundBook.title + scrollStep, 16);
-              frame[16] = '\0';
-              lcdWriteRowPadded(0, frame);
-              if (scrollStep == totalScrollSteps) {
-                titleFinalHoldStarted = true;
-                titlePauseEndMs = nowMs + 500;
-              }
-            }
-          } else if (titleFinalHoldStarted && nowMs >= titlePauseEndMs) {
-            titlePhaseDone = true;
+      if (wrongShelfAlertActive) {
+        // Non-blocking full alert: pulse Buzzer + Red LED + all-60-LED red blink
+        unsigned long phaseDurMs = wrongAlertPhaseOn ? WRONG_SHELF_ALERT_ON_MS : WRONG_SHELF_ALERT_OFF_MS;
+        if (nowMs - wrongAlertPhaseChangeMs >= phaseDurMs) {
+          wrongAlertPhaseOn = !wrongAlertPhaseOn;
+          wrongAlertPhaseChangeMs = nowMs;
+          if (wrongAlertPhaseOn) {
+            renderWrongShelfAlertStrip(true, targetZoneIndex, targetSlot);
+            digitalWrite(RED_LED_PIN, HIGH);
+            digitalWrite(BUZZER_PIN, HIGH);
+          } else {
+            digitalWrite(BUZZER_PIN, LOW);
+            digitalWrite(RED_LED_PIN, LOW);
+            renderWrongShelfAlertStrip(false, targetZoneIndex, targetSlot);
           }
         }
-      } else {
-        unsigned long elapsedMs = nowMs - waitStart;
-        unsigned long remSec = (elapsedMs < BOOK_PLACEMENT_TIMEOUT_MS)
-                                   ? ((BOOK_PLACEMENT_TIMEOUT_MS - elapsedMs + 999UL) / 1000UL)
-                                   : 0UL;
-        if (remSec != lastCountdownSecShown) {
-          lastCountdownSecShown = remSec;
+
+        // Alternate 16x2 LCD between wrong-spot warning and exact target location
+        if (nowMs - lastWrongLcdToggleMs >= WRONG_SHELF_LCD_TOGGLE_MS) {
+          lastWrongLcdToggleMs = nowMs;
+          wrongLcdPage = (wrongLcdPage == 0) ? 1 : 0;
           char row1Buf[24];
           char row2Buf[24];
-          if (((remSec / 2UL) % 2UL) == 0UL) {
-            snprintf(row1Buf, sizeof(row1Buf), "Plz Put Book In ");
-            snprintf(row2Buf, sizeof(row2Buf), "Given Place %2lus ", remSec);
+          if (wrongLcdPage == 0) {
+            snprintf(row1Buf, sizeof(row1Buf), "Book Placed In  ");
+            snprintf(row2Buf, sizeof(row2Buf), "  Wrong Spot!   ");
           } else {
-            snprintf(row1Buf, sizeof(row1Buf), "%-16.16s", shelfLine);
-            snprintf(row2Buf, sizeof(row2Buf), hasTargetSwitches ? "Put Book (%2lus)  " : "Guidance (%2lus)  ", remSec);
+            snprintf(row1Buf, sizeof(row1Buf), "%-16.16s", moveToLcdLine);
+            snprintf(row2Buf, sizeof(row2Buf), "SW#%u Is Wrong!  ", (unsigned int)activeWrongSwCopy.id);
           }
           strncpy(lastLcdLine1, row1Buf, sizeof(lastLcdLine1) - 1);
           lastLcdLine1[sizeof(lastLcdLine1) - 1] = '\0';
           strncpy(lastLcdLine2, row2Buf, sizeof(lastLcdLine2) - 1);
           lastLcdLine2[sizeof(lastLcdLine2) - 1] = '\0';
           lcdWriteScreen16x2(row1Buf, row2Buf);
-
-          Serial.print(F("[TIMER]    Waiting for book return on Shelf "));
-          Serial.print(foundBook.shelf);
-          Serial.print(F(", Rack "));
-          Serial.print(foundBook.rack);
-          Serial.print(F(": "));
-          Serial.print(remSec);
-          Serial.println(F("s remaining"));
+          lcd.backlight();
         }
-      }
 
-      // Non-blocking breathing faint-white gradient update (~22 FPS, <2ms frame)
-      if (nowMs - lastStripAnimMs >= 45UL) {
-        lastStripAnimMs = nowMs;
-        renderBookSlotWithGradient(targetZoneIndex, targetSlot, stripColor(0, 255, 0), nowMs - waitStart);
+        // Periodic Serial Monitor reminder every 2 seconds while alarm stays active
+        if (nowMs - lastWrongSerialReminderMs >= WRONG_SHELF_SERIAL_LOG_MS) {
+          lastWrongSerialReminderMs = nowMs;
+          unsigned long alarmSec = (nowMs - wrongAlertStartMs) / 1000UL;
+          Serial.print(F("[ALERT]    Wrong-shelf alarm ACTIVE ("));
+          Serial.print(alarmSec);
+          Serial.print(F("s) | Wrong: SW#"));
+          Serial.print(activeWrongSwCopy.id);
+          Serial.print(F(" (S"));
+          Serial.print(activeWrongSwCopy.shelf);
+          Serial.print(F(" R"));
+          Serial.print(activeWrongSwCopy.rack);
+          Serial.print(F(" Slot "));
+          Serial.print(activeWrongSwCopy.slot);
+          Serial.print(F(") | Move book to: "));
+          Serial.print(expectedTargetLabel);
+          Serial.println(F(" | Logged: library_logs/records/unsuccessful"));
+        }
+      } else {
+        // Non-blocking LCD title scroll -> then alternate "Plz Put Book In / Given Place XXs" & "Shelf:X Rack:Y / Put Book (XXs)"
+        if (!titlePhaseDone) {
+          if (totalScrollSteps == 0) {
+            if (nowMs >= titlePauseEndMs) {
+              titlePhaseDone = true;
+            }
+          } else {
+            if (scrollStep == 0) {
+              if (nowMs >= titlePauseEndMs) {
+                scrollStep = 1;
+                lastTitleScrollStepMs = nowMs;
+                char frame[17];
+                strncpy(frame, foundBook.title + scrollStep, 16);
+                frame[16] = '\0';
+                lcdWriteRowPadded(0, frame);
+                if (scrollStep == totalScrollSteps) {
+                  titleFinalHoldStarted = true;
+                  titlePauseEndMs = nowMs + 500;
+                }
+              }
+            } else if (scrollStep < totalScrollSteps) {
+              if (nowMs - lastTitleScrollStepMs >= (unsigned long)scrollSpeedMs) {
+                lastTitleScrollStepMs = nowMs;
+                scrollStep++;
+                char frame[17];
+                strncpy(frame, foundBook.title + scrollStep, 16);
+                frame[16] = '\0';
+                lcdWriteRowPadded(0, frame);
+                if (scrollStep == totalScrollSteps) {
+                  titleFinalHoldStarted = true;
+                  titlePauseEndMs = nowMs + 500;
+                }
+              }
+            } else if (titleFinalHoldStarted && nowMs >= titlePauseEndMs) {
+              titlePhaseDone = true;
+            }
+          }
+        } else {
+          unsigned long elapsedMs = nowMs - waitStart;
+          unsigned long remSec = (elapsedMs < BOOK_PLACEMENT_TIMEOUT_MS)
+                                     ? ((BOOK_PLACEMENT_TIMEOUT_MS - elapsedMs + 999UL) / 1000UL)
+                                     : 0UL;
+          if (remSec != lastCountdownSecShown) {
+            lastCountdownSecShown = remSec;
+            char row1Buf[24];
+            char row2Buf[24];
+            if (((remSec / 2UL) % 2UL) == 0UL) {
+              snprintf(row1Buf, sizeof(row1Buf), "Plz Put Book In ");
+              snprintf(row2Buf, sizeof(row2Buf), "Given Place %2lus ", remSec);
+            } else {
+              snprintf(row1Buf, sizeof(row1Buf), "%-16.16s", shelfLine);
+              snprintf(row2Buf, sizeof(row2Buf), hasTargetSwitches ? "Put Book (%2lus)  " : "Guidance (%2lus)  ", remSec);
+            }
+            strncpy(lastLcdLine1, row1Buf, sizeof(lastLcdLine1) - 1);
+            lastLcdLine1[sizeof(lastLcdLine1) - 1] = '\0';
+            strncpy(lastLcdLine2, row2Buf, sizeof(lastLcdLine2) - 1);
+            lastLcdLine2[sizeof(lastLcdLine2) - 1] = '\0';
+            lcdWriteScreen16x2(row1Buf, row2Buf);
+
+            Serial.print(F("[TIMER]    Waiting for book return on Shelf "));
+            Serial.print(foundBook.shelf);
+            Serial.print(F(", Rack "));
+            Serial.print(foundBook.rack);
+            Serial.print(F(": "));
+            Serial.print(remSec);
+            Serial.println(F("s remaining"));
+          }
+        }
+
+        // Non-blocking breathing faint-white gradient update (~22 FPS, <2ms frame)
+        if (nowMs - lastStripAnimMs >= 45UL) {
+          lastStripAnimMs = nowMs;
+          renderBookSlotWithGradient(targetZoneIndex, targetSlot, stripColor(0, 255, 0), nowMs - waitStart);
+        }
       }
 
       delay(20);
     }
 
+    // Guarantee warning buzzer & red LED are OFF immediately upon exiting placement loop
+    digitalWrite(BUZZER_PIN, LOW);
+    digitalWrite(RED_LED_PIN, LOW);
+
     if (!hasTargetSwitches) {
+      if (wrongShelfAlertActive) {
+        Serial.println(F("==================================================="));
+        Serial.println(F("[WARN]     Wrong-shelf alert ended (18s guidance window expired; target rack has no wired switch)."));
+        Serial.println(F("           Earlier wrong-shelf event was already dispatched to 'library_logs/records/unsuccessful'."));
+        Serial.println(F("==================================================="));
+        clearLedStrip();
+        digitalWrite(GREEN_LED_PIN, LOW);
+        triggerPostRoundSync = true;
+        resetSystem(false);
+        return;
+      }
+
       // No wired switch on this shelf/rack -> complete guidance cleanly to 'successful' after 18s
       char note[192];
       snprintf(note, sizeof(note), "Student & book scan successful; guided \"%.64s\" to Shelf %u, Rack %u (no switch configured)",
@@ -5280,30 +5592,72 @@ void handleBookScan(const char* uid) {
 
     if (bookPlaced && placedSwitchIdx >= 0) {
       // SUCCESSFUL RETURN: Limit switch went active -> Book kept cleanly!
-      Serial.print(F("[RETURN]   BOOK RETURNED SUCCESSFULLY! Verified on SW#"));
-      Serial.print(limitSwitches[placedSwitchIdx].id);
-      Serial.print(F(" (GPIO"));
-      Serial.print(limitSwitches[placedSwitchIdx].pin);
-      Serial.print(F(" | S"));
-      Serial.print(limitSwitches[placedSwitchIdx].shelf);
-      Serial.print(F(" R"));
-      Serial.print(limitSwitches[placedSwitchIdx].rack);
-      Serial.print(F(" Slot"));
-      Serial.print(limitSwitches[placedSwitchIdx].slot);
-      Serial.println(F(")"));
+      if (wrongShelfAlertActive) {
+        unsigned long alarmDurSec = (millis() - wrongAlertStartMs) / 1000UL;
+        Serial.println(F("==================================================="));
+        Serial.println(F("[RETURN]   WRONG-SHELF ALERT CLEARED! BOOK CORRECTED!"));
+        Serial.print(F("           Moved From    : SW#"));
+        Serial.print(activeWrongSwCopy.id);
+        Serial.print(F(" (S"));
+        Serial.print(activeWrongSwCopy.shelf);
+        Serial.print(F(" R"));
+        Serial.print(activeWrongSwCopy.rack);
+        Serial.print(F(" Slot "));
+        Serial.print(activeWrongSwCopy.slot);
+        Serial.println(F(")"));
+        Serial.print(F("           Placed At     : SW#"));
+        Serial.print(placedSwCopy.id);
+        Serial.print(F(" (GPIO"));
+        Serial.print(placedSwCopy.pin);
+        Serial.print(F(" | S"));
+        Serial.print(placedSwCopy.shelf);
+        Serial.print(F(" R"));
+        Serial.print(placedSwCopy.rack);
+        Serial.print(F(" Slot "));
+        Serial.print(placedSwCopy.slot);
+        Serial.println(F(")"));
+        Serial.print(F("           Alarm Duration: "));
+        Serial.print(alarmDurSec);
+        Serial.print(F("s (wrong switch hits: "));
+        Serial.print(wrongSwitchHits);
+        Serial.println(F(")"));
+        Serial.println(F("==================================================="));
+      } else {
+        Serial.print(F("[RETURN]   BOOK RETURNED SUCCESSFULLY! Verified on SW#"));
+        Serial.print(placedSwCopy.id);
+        Serial.print(F(" (GPIO"));
+        Serial.print(placedSwCopy.pin);
+        Serial.print(F(" | S"));
+        Serial.print(placedSwCopy.shelf);
+        Serial.print(F(" R"));
+        Serial.print(placedSwCopy.rack);
+        Serial.print(F(" Slot"));
+        Serial.print(placedSwCopy.slot);
+        Serial.println(F(")"));
+      }
 
       char okNote[192];
-      snprintf(okNote, sizeof(okNote), "Student scan + Book scan + Return successful: \"%.56s\" placed at Shelf %u, Rack %u (SW#%u Slot %u PRESENT)",
-               foundBook.title, (unsigned int)foundBook.shelf, (unsigned int)foundBook.rack,
-               (unsigned int)limitSwitches[placedSwitchIdx].id,
-               (unsigned int)limitSwitches[placedSwitchIdx].slot);
+      if (wrongShelfAlertActive) {
+        snprintf(okNote, sizeof(okNote),
+                 "Corrected from wrong SW#%u; \"%.48s\" placed at Shelf %u, Rack %u (SW#%u Slot %u PRESENT)",
+                 (unsigned int)activeWrongSwCopy.id,
+                 foundBook.title, (unsigned int)foundBook.shelf, (unsigned int)foundBook.rack,
+                 (unsigned int)placedSwCopy.id,
+                 (unsigned int)placedSwCopy.slot);
+      } else {
+        snprintf(okNote, sizeof(okNote),
+                 "Student scan + Book scan + Return successful: \"%.56s\" placed at Shelf %u, Rack %u (SW#%u Slot %u PRESENT)",
+                 foundBook.title, (unsigned int)foundBook.shelf, (unsigned int)foundBook.rack,
+                 (unsigned int)placedSwCopy.id,
+                 (unsigned int)placedSwCopy.slot);
+      }
       char okSwInfo[64];
       snprintf(okSwInfo, sizeof(okSwInfo), "SW#%u (GPIO%u S%uR%u#%u) -> PRESENT",
-               (unsigned int)limitSwitches[placedSwitchIdx].id,
-               (unsigned int)limitSwitches[placedSwitchIdx].pin,
-               (unsigned int)limitSwitches[placedSwitchIdx].shelf,
-               (unsigned int)limitSwitches[placedSwitchIdx].rack,
-               (unsigned int)limitSwitches[placedSwitchIdx].slot);
+               (unsigned int)placedSwCopy.id,
+               (unsigned int)placedSwCopy.pin,
+               (unsigned int)placedSwCopy.shelf,
+               (unsigned int)placedSwCopy.rack,
+               (unsigned int)placedSwCopy.slot);
 
       // Dispatch immediately to Firestore 'library_logs/records/successful'
       queueFirestoreLog("BOOK_RETURNED",
@@ -5316,7 +5670,7 @@ void handleBookScan(const char* uid) {
                         foundBook.rack,
                         okNote,
                         FIRESTORE_COL_SUCCESSFUL,
-                        "Book Scan & Return Successful",
+                        wrongShelfAlertActive ? "Book Corrected & Returned" : "Book Scan & Return Successful",
                         "SUCCESS",
                         "SUCCESS",
                         "RETURNED_SWITCH_ACTIVE",
@@ -5346,6 +5700,12 @@ void handleBookScan(const char* uid) {
       return;
     } else {
       // UNSUCCESSFUL RETURN: Wait timer expired and book was NOT kept on the switch!
+      LimitSwitchSlot firstTargetCopy;
+      memset(&firstTargetCopy, 0, sizeof(firstTargetCopy));
+      if (targetSwCount > 0 && targetSwIndices[0] >= 0 && (size_t)targetSwIndices[0] < swCount) {
+        firstTargetCopy = snapSlots[targetSwIndices[0]];
+      }
+
       Serial.print(F("[WARN]     RETURN FAILED! Student \""));
       Serial.print(activeStudentName);
       Serial.print(F("\" scanned \""));
@@ -5363,14 +5723,14 @@ void handleBookScan(const char* uid) {
                "Student scan + Book scan succeeded, but \"%.48s\" NOT kept on Shelf %u, Rack %u within %us (SW#%u stayed EMPTY)",
                foundBook.title, (unsigned int)foundBook.shelf, (unsigned int)foundBook.rack,
                (unsigned int)(BOOK_PLACEMENT_TIMEOUT_MS / 1000),
-               (unsigned int)limitSwitches[targetSwIndices[0]].id);
+               (unsigned int)firstTargetCopy.id);
       char failSwInfo[64];
       snprintf(failSwInfo, sizeof(failSwInfo), "SW#%u (GPIO%u S%uR%u#%u) -> EMPTY (18s Timeout)",
-               (unsigned int)limitSwitches[targetSwIndices[0]].id,
-               (unsigned int)limitSwitches[targetSwIndices[0]].pin,
-               (unsigned int)limitSwitches[targetSwIndices[0]].shelf,
-               (unsigned int)limitSwitches[targetSwIndices[0]].rack,
-               (unsigned int)limitSwitches[targetSwIndices[0]].slot);
+               (unsigned int)firstTargetCopy.id,
+               (unsigned int)firstTargetCopy.pin,
+               (unsigned int)firstTargetCopy.shelf,
+               (unsigned int)firstTargetCopy.rack,
+               (unsigned int)firstTargetCopy.slot);
 
       // Dispatch immediately to Firestore 'library_logs/records/unsuccessful'
       queueFirestoreLog("BOOK_NOT_RETURNED",
