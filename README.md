@@ -20,7 +20,7 @@
 - [Core Features](#core-features)
 - [Interactive Serial Commands](#interactive-serial-commands-115200-baud)
 - [ESP32 Task Manager (`all` command)](#esp32-task-manager-all-command)
-- [Periodic 30-Second Time & Calendar Broadcast](#periodic-30-second-time--calendar-broadcast)
+- [On-Demand Time & Calendar (`time now` command)](#on-demand-time--calendar-time-now-command)
 - [Commands Audit Trail (`commands-log` collection)](#commands-audit-trail-commands-log-collection)
 - [Hardware & Pinout Reference](#hardware--pinout-reference)
   - [1. RC522 RFID Reader (SPI / VSPI)](#1-rc522-rfid-reader-spi--vspi)
@@ -51,22 +51,24 @@
   - Live inspection utility functioning like a professional operating system task manager. Displays dual-core task assignments (Core 0 cloud/storage engine & Core 1 real-time UI engine), live FreeRTOS task status table (`uxTaskGetSystemState`), memory utilization (heap, watermark, max alloc block), and persistent ROM data.
 - **Commands Audit Trail to Firestore (`commands-log`)**:
   - Every Serial CLI command execution is automatically synchronized to a dedicated Firestore collection `commands-log`. Each document uses a timestamp ID (`YYYY-MM-DD_HHMMSS`) and records complete pre-execution state (`stateBefore`), Serial Monitor output (`serialOutput`), action summary, and post-execution state (`stateAfter` - e.g. what was done or left after `clr`).
-- **30-Second Periodic Time & Calendar Broadcaster**:
-  - Automatically broadcasts full calendar and clock metrics (Year, Day of Year, Month name and number, Date, Day of Week, 24-hour time, 12-hour time with AM/PM, IST UTC+5:30 offset, ISO-8601, and System Uptime) to the Serial Monitor every 30 seconds.
+- **On-Demand Time & Calendar (`time now` command)**:
+  - Prints full calendar and clock metrics (Day of Week, Date, 24h/12h IST time, UTC+5:30 offset, ISO-8601, Day of Year, and System Uptime) to the Serial Monitor **only when requested** via `time now` (or `time`; the old 30-second automatic broadcast has been removed).
 - **Dual-Core FreeRTOS Partitioning & Priority Scheduling**:
   - **Core 1 (Real-Time Hardware Engine - Priority 3 TOP PRIORITY, default 8 KB stack)**: Dedicated to high-frequency SPI RFID polling, 16x2 I2C LCD animations, buzzer tones, dual-LED feedback, debounced book-presence limit switches, the local LAN Web Dashboard server, and serial CLI commands. Scanning evaluates with **instant 0ms zero network latency**. Elevated to **Priority 3** so hardware feedback is never interrupted or delayed by background networking.
-  - **Core 0 (Background Cloud Worker - Priority 1 LOW PRIORITY, `12288`-byte stack)**: Runs `FirestoreSyncTask` managing Wi-Fi connectivity, NTP time synchronization, Firebase email/password authentication, periodic 20-second roster/book diff checks, and non-blocking transaction dispatching. Operates strictly as a **low-priority background worker** with extended 30-second server response timeouts and automatic SSL socket clearing (`fbdo.clear()`) to withstand mobile hotspot latency.
+  - **Core 0 (Background Cloud Worker - Priority 1 LOW PRIORITY, `12288`-byte stack)**: Runs `FirestoreSyncTask` managing Wi-Fi connectivity, NTP time synchronization, Firebase email/password authentication, periodic 15-second auto-sync diff checks (odd cycles: all 3 collections; even cycles: `student_names` only), and non-blocking transaction dispatching. Operates strictly as a **low-priority background worker** with extended 30-second server response timeouts, `12288`-byte HTTP response buffer, and automatic SSL socket clearing (`fbdo.clear()`) to withstand mobile hotspot latency.
 - **Strict Separation of Concerns (Zero Cloud Spam on LCD)**:
   - The 16x2 LCD is reserved for physical patron guidance, Wi-Fi captive portal credential handshakes (`Credentials Recd`, `WiFi Connected!`, `WiFi Conn Failed`), and explicit visual/audio CLI hardware tests (`testled`, `testgreen`, `testred`, `teststrip`, `testbuzzer`). Routine Wi-Fi telemetry, NTP handshakes, and cloud sync payloads stay isolated on the USB Serial Monitor (`115200` baud) and LAN dashboard.
-- **Offline-First Roster & Book Catalog Caching (Hot NVS Reload)**:
-  - The student roster and library book catalog are synchronized strictly from Google Cloud Firestore (`student_names` and `book_names` collections, with full `nextPageToken` pagination) and cached in ESP32 Non-Volatile Storage (NVS / Preferences under `"students"` and `"books"` namespaces), protected by a FreeRTOS `nvsMutex` across Core 0 and Core 1. There is no hardcoded book catalog fallback.
+- **Offline-First Roster, Book & Switch Caching (Hot NVS Reload + Safe Pin Override)**:
+  - The student roster, book catalog, and switch connections are synchronized from Google Cloud Firestore (`student_names`, `book_names`, and `switches_connection`, paginated at 10 docs/page with hardened `bufferOverflow()`, empty-body, JSON-parse, and partial-parse wipe guards) and cached in ESP32 NVS (`"students"`, `"books"`, `"switches"`), protected by `nvsMutex` across Core 0 and Core 1. There is no hardcoded book catalog fallback.
   - Validates card and book active status locally. Suspended cards or unavailable books (`active: false`) are immediately handled on-device.
-  - Automatically compares local ROM against Firestore every 20 seconds when idle (printing `[ROM-SYNC]` countdown marks at `18, 15, 13, 8, 5, 4, 3, 2, 1` seconds remaining, plus immediately after completed rounds) and hot-reloads diffs into NVS without rebooting the ESP32.
-- **WS2812B Shelf Zone LED Guidance & Physical Limit Switches**:
-  - Drives a 60-LED WS2812B strip on `GPIO 13` divided into a 2×2 shelf/rack zone layout configured in [`include/shelf_mapping.h`](include/shelf_mapping.h): **Shelf 1 (Left)** Rack 1 (`0–14`), Shelf 1 Rack 2 (`15–29`), **Shelf 2 (Right)** Rack 1 (`30–44`), and Shelf 2 Rack 2 (`45–59`), where Rack 1 is always the bottom rack and Rack 2 is above it. Strip brightness is capped at `60/255` (`LED_STRIP_BRIGHTNESS`).
-  - Reads 4 `INPUT_PULLUP` limit switch slots (`GPIO 32`, `33`, `14`, `16` — 8 lever switches wired **2-in-series / AND** per slot) with `50 ms` debouncing (`LIMIT_SW_DEBOUNCE_MS`) to track real-time physical book slot occupancy (`LOW` = **both** switches pressed / `PRESENT`, `HIGH` = 0 or 1 pressed / `EMPTY`), mapped to cataloged books via [`include/shelf_mapping.h`](include/shelf_mapping.h).
-- **WPA2-Protected Wi-Fi Captive Portal (`ShelfSense-Setup`)**:
-  - Attempts `WIFI_STA` first on boot using saved NVS credentials (`"wifi_cred"`) or `include/secrets.h` defaults (clearing stale NVS passwords if `include/secrets.h` updates the password for the same SSID). Applies a 30-second disconnect grace period (`WIFI_DISCONNECT_GRACE_PERIOD_MS = 30000`) with reconnection retries before falling back to the `ShelfSense-Setup` SoftAP (`http://192.168.4.1`). Features RFC 8910 DHCP Option 114 and OS captive-network-assistant probes, LCD credential/connection feedback, and automatic 25-second STA recovery attempts when no SoftAP clients are attached.
+  - Automatically diffs against Firestore every **15 seconds** when idle (printing `[ROM-SYNC]` countdown marks at `13, 10, 8, 5, 4, 3, 2, 1`s): **odd cycles** (`1st, 3rd, 5th…`, every 30s) sync all 3 (`student_names` + `book_names` + `switches_connection`); **even cycles** (`2nd, 4th, 6th…`) sync `student_names` **only**. Writes to NVS **only when data actually changes** (zero needless flash wear).
+  - Switch configs use [`include/shelf_mapping.h`](include/shelf_mapping.h) as baseline: offline boot compares `.h` vs NVS and keeps NVS if different; online sync accepts valid, safe, unique Firestore pin overrides (releasing moved old GPIOs with `pinMode(oldPin, INPUT)`) and falls back to `.h` pins on missing, unsafe (e.g. `31`), or duplicate pins.
+- **WS2812B 3-LED Slot Gradient, Wrong-Shelf Full Alert & Physical Limit Switches**:
+  - Drives a 60-LED WS2812B strip on `GPIO 13` divided into four 15-LED rack zones configured in [`include/shelf_mapping.h`](include/shelf_mapping.h): **Shelf 1 (Left)** Rack 1 (`0–14`), Shelf 1 Rack 2 (`15–29`), **Shelf 2 (Right)** Rack 1 (`30–44`), and Shelf 2 Rack 2 (`45–59`). `renderBookSlotWithGradient()` lights the target book's 3 LEDs solid green with a breathing faint-white distance gradient across the active rack (brightness capped at `60/255`).
+  - Pressing a **wrong** switch during book return immediately queues `BOOK_WRONG_SHELF` to `library_logs/records/unsuccessful` and triggers a full alert (`BUZZER_PIN` + `RED_LED_PIN` + all 60 LEDs flashing red, alternating with the 3 target green LEDs as a guide, plus `"Book Placed In / Wrong Spot!"` / `"Move To S<S> R<R>#<slot> / SW#<id> Is Wrong!"` on the 16x2 LCD) until the book is placed on the correct target switch (or until the 18s window expires on unwired target racks).
+  - Reads 4 `INPUT_PULLUP` limit switch slots (`GPIO 32`, `33`, `14`, `16` — 8 lever switches wired **2-in-series / AND** per slot) with `50 ms` debouncing (`LIMIT_SW_DEBOUNCE_MS`) to track real-time physical book slot occupancy (`LOW` = **both** switches pressed / `PRESENT`, `HIGH` = 0 or 1 pressed / `EMPTY`), mapped via `switches_connection` and [`include/shelf_mapping.h`](include/shelf_mapping.h).
+- **Multi-SSID Wi-Fi List & WPA2-Protected Captive Portal (`ShelfSense-Setup`)**:
+  - Supports an expandable `WIFI_NETWORKS[]` array in [`include/secrets.h`](include/secrets.h) (6 placeholder slots by default, skipping empty/`YOUR_WIFI_SSID*` entries). On boot, tries distinct NVS `"wifi_cred"` first (clearing stale NVS passwords if `secrets.h` changed for that SSID), scans nearby Wi-Fi networks once so out-of-range SSIDs are skipped fast, connects to in-range entries in list order, and round-robins across all known networks during disconnects and idle portal retries. Applies a 30-second disconnect grace period before launching `ShelfSense-Setup` (`http://192.168.4.1`) with RFC 8910 Option 114 and OS captive-portal probes.
 - **Local LAN Web Dashboard (`DASHBOARD_PORT = 8080`)**:
   - Serves an embedded live status dashboard on `http://<ESP32-IP>:8080` and `http://shelfsense.local:8080` (mDNS) whenever connected to Wi-Fi—even without internet access—displaying the mirrored 16x2 LCD, FSM state, RFID reader status, LED/buzzer indicators, all 4 LED strip zones, all 4 limit switch states, memory/NVS queues, and filterable live logs.
 - **LCD Backlight Auto-Dim (5-Minute Inactivity)**:
@@ -92,7 +94,7 @@ stateDiagram-v2
         WiFiConnect --> NTPSync: Sync Clock (IST GMT+5:30)
         NTPSync --> FirebaseAuth: Email/Password Token
         FirebaseAuth --> InitialRosterSync: Fetch Firestore 'student_names' -> Cache to ROM
-        InitialRosterSync --> BackgroundLoop: 20s Diff Check & Offline Log Flush
+        InitialRosterSync --> BackgroundLoop: 15s Diff Check (Odd S+B+SW / Even S) & Offline Log Flush
     }
 
     state "State 0: WAITING_FOR_STUDENT (Core 1)" as WaitingForStudent {
@@ -128,14 +130,17 @@ stateDiagram-v2
     BookFound --> ReturnVerify: Beep + Green LED | Resolve Switch(es) from NVS + shelf_mapping.h
 
     state "Return Placement Verification (18s Window)" as ReturnVerify {
-        [*] --> HighlightZone: Light Target WS2812B Zone Green
+        [*] --> HighlightZone: 3-LED Target Green + Faint-White Breathing Gradient
         HighlightZone --> WaitSwitch: Show "Plz Put Book In / Given Place XXs" & "Shelf:X Rack:Y"
+        WaitSwitch --> WrongShelfAlert: Wrong Switch Pressed (LOW)
+        WrongShelfAlert --> WrongShelfAlert: Buzzer + Red LED + All-Strip Red Blink + LCD "Wrong Spot!" (Log unsuccessful)
+        WrongShelfAlert --> ReturnSuccess: Moved to Target Switch (LOW)
         WaitSwitch --> ReturnSuccess: Target Switch goes ACTIVE (LOW)
         WaitSwitch --> ReturnFailed: 18s Timeout (Switch still EMPTY)
     }
 
     ReturnSuccess --> PostRoundTrigger: LCD "Book Returned! / Successful!" + Green Buzz -> Log successful
-    ReturnFailed --> PostRoundTrigger: Red Zone + LCD "Warning: Book / Not Returned!" -> Log unsuccessful
+    ReturnFailed --> PostRoundTrigger: Red Slot + LCD "Warning: Book / Not Returned!" -> Log unsuccessful
 
     PostRoundTrigger --> WaitingForStudent: Auto-Reset & Trigger Immediate Background Cloud Sync
 ```
@@ -151,12 +156,13 @@ stateDiagram-v2
   - Automatically identifies cards marked `active: false` in Firestore.
   - Triggers an instant on-device denial sequence (`"Card Suspended / Contact Admin"`, 2 warning beeps + Red LED) without issuing book access.
 - **Categorized Cloud Audit Logging (`library_logs/records/{anonymous,successful,unsuccessful}`)**:
-  - Verified physical book returns (`BOOK_RETURNED`, or `BOOK_PROCESSED` on racks without wired switches) write to `library_logs/records/successful`.
-  - Scans where the student scanned both cards but never placed the book within the 18s window (`BOOK_NOT_RETURNED`) write to `library_logs/records/unsuccessful`.
+  - Verified physical book returns (`BOOK_RETURNED`, noting `"Corrected from wrong SW#<id>..."` if corrected after a wrong-shelf alert, or `BOOK_PROCESSED` on racks without wired switches) write to `library_logs/records/successful`.
+  - Wrong-shelf placements (`BOOK_WRONG_SHELF`, dispatched immediately while the alarm stays active until corrected) and 18s placement timeouts (`BOOK_NOT_RETURNED`) write to `library_logs/records/unsuccessful`.
   - Wrong-order scans (`WRONG_TAG_ORDER`), unrecognized tags (`SECURITY_ALERT`), suspended credentials (`CARD_SUSPENDED`/`BOOK_SUSPENDED`), and inactivity timeouts (`SESSION_TIMEOUT`) write to `library_logs/records/anonymous`.
-- **Non-Blocking Return & Session Timers (`18s` Scan / `18s` Placement)**:
+- **Non-Blocking Return & Session Timers (`18s` Scan / `18s` Placement) + Wrong-Shelf Full Alert**:
   - Inactivity during book scanning (`SESSION_TIMEOUT_MS = 18000`) triggers an alert, logs to `anonymous`, and resets to standby; wrong-card retries renew `+18s`.
-  - After scanning a valid book (`BOOK_PLACEMENT_TIMEOUT_MS = 18000`), ShelfSense checks NVS + `shelf_mapping.h` to resolve the mapped limit switch(es) for that book's `(shelf, rack)`, scrolls the title non-blockingly while cycling `"Plz Put Book In / Given Place XXs"` and `"Shelf:X  Rack:Y / Put Book (XXs)"`, confirms `"Book Returned! / Successful!"` the instant the switch goes `LOW`, or triggers a Red warning `"Warning: Book / Not Returned!"` if `18s` elapse without placement.
+  - After scanning a valid book (`BOOK_PLACEMENT_TIMEOUT_MS = 18000`), ShelfSense highlights the target book's 3 LEDs solid green with a breathing faint-white distance gradient (`renderBookSlotWithGradient()`), scrolls the title non-blockingly on the 16x2 LCD while cycling `"Plz Put Book In / Given Place XXs"` and `"Shelf:X  Rack:Y / Put Book (XXs)"`, confirms `"Book Returned! / Successful!"` the instant the target switch goes `LOW`, or triggers a Red warning `"Warning: Book / Not Returned!"` if `18s` elapse without placement.
+  - If a student presses a **wrong** switch (`EMPTY -> PRESENT`, 50ms debounced), ShelfSense immediately logs `BOOK_WRONG_SHELF` to `library_logs/records/unsuccessful`, alternates the 16x2 LCD between `"Book Placed In / Wrong Spot!"` and `"Move To S<S> R<R>#<slot> / SW#<id> Is Wrong!"`, and pulses `BUZZER_PIN` + `RED_LED_PIN` + all 60 WS2812B LEDs red (showing the 3 target green LEDs in the off gap) continuously until the book is placed in the correct spot (on wired target racks).
 
 ---
 
@@ -171,8 +177,9 @@ ShelfSense provides a non-blocking interactive command-line interface directly o
 | Command | Action & Behavior |
 | :--- | :--- |
 | `com` | **Command Reference Help**: Lists all available Serial CLI commands and describes each command's function. Logged to Serial & Firestore (`[NO LCD]`). |
-| `all` | **ESP32 Task Manager**: Full diagnostic task manager dump showing hardware & chip architecture, Core 0 and Core 1 dual-core workload assignments, live FreeRTOS task status table (`uxTaskGetSystemState`), RAM internal memory utilization (heap, watermark, max block), and persistent ROM data (`students`, `books`, `off_logs`). Logged to Serial & Firestore (`[NO LCD]`). |
-| `pending` *(or `pendingtasks`, `tasks`)* | **Pending Background Tasks & Timers**: Displays active session timers, next `20s` auto-sync countdown, pending cloud sync flags, RAM queues (`firestoreQueue`, `commandLogQueue`, `pendingCommandLogs`), offline ROM buffer count, portal grace status, and live FreeRTOS OS task states (`[NO LCD]`). |
+| `all` | **ESP32 Task Manager**: Full diagnostic task manager dump showing hardware & chip architecture, Core 0 and Core 1 dual-core workload assignments, live FreeRTOS task status table (`uxTaskGetSystemState`), RAM internal memory utilization (heap, watermark, max block), and persistent ROM data (`students`, `books`, `switches`, `off_logs`). Logged to Serial & Firestore (`[NO LCD]`). |
+| `time now` *(alias: `time`)* | **On-Demand Clock & Calendar**: Prints current ESP32 IST clock, calendar, ISO-8601 timestamp, and system uptime to Serial Monitor (`[TIME-NOW]`, `[NO LCD]`). |
+| `pending` *(or `pendingtasks`, `tasks`)* | **Pending Background Tasks & Timers**: Displays active session timers, next `15s` auto-sync countdown (`S+B+SW` on odd cycles, `S only` on even cycles), pending cloud sync flags, RAM queues (`firestoreQueue`, `commandLogQueue`, `pendingCommandLogs`), offline ROM buffer count, portal grace status, and live FreeRTOS OS task states (`[NO LCD]`). |
 | `pendinglogs` *(or `offlogs`, `queues`)* | **Inspect Pending Upload Logs**: Itemizes every pending entry waiting in NVS `"off_logs"` (target subcollection, `docId`, `eventType`, student, book, shelf/rack) and buffered command retry logs (`[NO LCD]`). |
 | `flushpending` *(or `flush`, `runpending`)* | **Flush Pending Queues Now**: Immediately signals Core 0 to drain offline ROM logs, buffered command logs, and pending student/book cloud syncs (`[NO LCD]`). |
 | `logsync` *(or `synclogs`, `uploadlogs`)* | **Manual Firebase Log Sync**: Immediately dispatches Core 0 to upload all pending offline NVS (`"off_logs"`) and RAM queued logs to Firebase (`[NO LCD]`). |
@@ -198,7 +205,8 @@ Only LED, strip, and buzzer commands show test status on the 16x2 LCD (`[LCD ON]
 | Command | Action & Behavior |
 | :--- | :--- |
 | `rom` | **Inspect Full ROM**: Dumps all cached student records, book catalog, switch connections (`"switches"`), buffered offline logs, heap RAM, and Wi-Fi link status. |
-| `upt` | **Force Cloud Update (All 3)**: Triggers an immediate, on-demand synchronization of `student_names`, `book_names`, and `switches_connection` to ROM and flushes offline logs. Diffs hot-reload directly into NVS without rebooting. |
+| `upt` | **Force Cloud Update (All 3)**: Triggers an immediate, on-demand synchronization of `student_names`, `book_names`, and `switches_connection` to ROM and flushes offline logs. Diffs hot-reload directly into NVS without rebooting (writes only what changed). |
+| `nvs update` *(alias: `nvsupdate`)* | **Compare & Diff-Sync All 3**: Same as `upt` — compares `student_names`, `book_names`, and `switches_connection` from Firestore against NVS and writes only changed collections (`[NO LCD]`). |
 | `clr` | **Clear All ROM & Enter REST Mode**: Erases all cached students, books, switches, and offline logs from NVS flash and sets the system to REST mode. Runs silently in the background without LCD disruption. If a card or book is scanned while in REST mode, the LCD alerts `"ROM Empty / System Rest Mode"`. Logs before state (all data), command run, serial output, and after state (0 left) to Firestore. |
 | `clrupt`| **Clear ROM & Fresh Sync All 3**: Clears local ROM and memory, then immediately downloads and caches fresh `student_names`, `book_names`, and `switches_connection` from Firestore without hardware reboot. |
 
@@ -226,7 +234,7 @@ Only LED, strip, and buzzer commands show test status on the 16x2 LCD (`[LCD ON]
 | `clrsw` *(aliases: `clrswitch`, `clrswitches`)* | **Clear Switch ROM**: Erases the switch connections cache (`"switches"` namespace) from persistent ROM. Students, books, and offline logs remain intact. |
 | `clruptsw` *(aliases: `clruptswitch`, `clruptswitches`)* | **Fresh Sync Switches**: Clears the switch cache and immediately downloads a fresh `switches_connection` config from Firestore without reboot. |
 
-### 4. Wi-Fi & Captive Portal Commands
+### 5. Wi-Fi & Captive Portal Commands
 | Command | Action & Behavior |
 | :--- | :--- |
 | `wifi` | **Inspect Wi-Fi Status**: Displays current Wi-Fi mode, SSID, IP address, RSSI, and provisioned credentials status in `"wifi_cred"` NVS. |
@@ -246,10 +254,10 @@ Typing `all` into the Serial Monitor invokes an operating-system-level Task Mana
 2. **Section 2: Dual-Core Task Workload Assignments**:
    - **Core 0 (Cloud, Network & Storage Engine)**:
      - Dedicated FreeRTOS background task: `FirestoreSyncTask` (Priority 1, `12288`-byte stack).
-     - Services: 20s diff checks (`student_names`, `book_names`) with Serial `[ROM-SYNC]` countdown (`18, 15, 13, 8, 5, 4, 3, 2, 1`s), asynchronous Firestore loggers (`library_logs` and `commands-log`), 15s offline ROM log flusher, Wi-Fi auto-reconnect & captive portal supervisor, NTP system clock synchronizer, TCP/IP stack (`wifi`, `tiT`, `sys_evt`).
+     - Services: 15s diff checks (odd cycles: `student_names` + `book_names` + `switches_connection`; even cycles: `student_names` only) with Serial `[ROM-SYNC]` countdown (`13, 10, 8, 5, 4, 3, 2, 1`s), asynchronous Firestore loggers (`library_logs` and `commands-log`), 15s offline ROM log flusher, Wi-Fi auto-reconnect & captive portal supervisor, NTP system clock synchronizer, TCP/IP stack (`wifi`, `tiT`, `sys_evt`).
    - **Core 1 (Real-Time Sensor, Dashboard & Interactive UI Engine)**:
      - Dedicated Arduino task: `loopTask` (Priority 3, default 8 KB stack).
-     - Services: RC522 SPI 0ms RFID card polling loop, debounced 4-switch `INPUT_PULLUP` book presence monitoring, LiquidCrystal I2C 16x2 real-time guidance animations, active buzzer, dual-LED & WS2812B strip feedback, LAN Web Dashboard HTTP/mDNS server (`DASHBOARD_PORT = 8080`), 18s inactivity watchdog timer, 30s clock broadcaster, interactive Serial CLI.
+     - Services: RC522 SPI 0ms RFID card polling loop, debounced 4-switch `INPUT_PULLUP` book presence monitoring, LiquidCrystal I2C 16x2 real-time guidance & wrong-spot alert animations, active buzzer, dual-LED & WS2812B 3-LED breathing gradient / full-strip red alert feedback, LAN Web Dashboard HTTP/mDNS server (`DASHBOARD_PORT = 8080`), 18s inactivity watchdog timer, interactive Serial CLI (`time now`, `nvs update`, etc.).
 3. **Section 3: FreeRTOS Task Manager Table (Live Tasks)**:
    - Queries `uxTaskGetSystemState()` to display an itemized table of all active tasks:
      ```text
@@ -275,24 +283,17 @@ Typing `all` into the Serial Monitor invokes an operating-system-level Task Mana
 
 ---
 
-## Periodic 30-Second Time & Calendar Broadcast
+## On-Demand Time & Calendar (`time now` command)
 
-ShelfSense incorporates an autonomous 30-second system clock and calendar broadcaster in the main real-time loop. Every 30 seconds, it outputs full date, calendar, time, timezone, and uptime details directly to the Serial Monitor:
+The old automatic 30-second clock print has been removed to keep the Serial Monitor clean. Type `time now` (or `time`) whenever you want the current ESP32 IST clock, calendar, ISO-8601 timestamp, and uptime (`[NO LCD]`, logged to `commands-log`):
 
 ```text
 ================================================================================
-              ESP32 SYSTEM CLOCK & CALENDAR (30-SECOND UPDATE)                 
+                  ESP32 SYSTEM CLOCK & CALENDAR (TIME NOW)
 ================================================================================
-[TIME-30S] Full Date & Time : Monday, 09 November 2026 | 21:35:30
-           • Day of Week    : Monday
-           • Date (Day)     : 09
-           • Month          : November (Month 11 of 12)
-           • Year           : 2026 (Day 313 of Year)
-           • Time (24-Hour) : 21:35:30 IST
-           • Time (12-Hour) : 09:35:30 PM IST
-           • ISO-8601 Stamp : 2026-11-09T21:35:30+05:30
-           • Timezone       : Indian Standard Time (IST, UTC+05:30, GMT Offset: +19800s)
-           • System Uptime  : 0d 0h 5m 30s (330000 ms)
+[TIME-NOW] Wednesday, 23 December 2026 | 20:15:30 IST (08:15:30 PM)
+           • ISO-8601      : 2026-12-23T20:15:30+05:30 | Day 357 of year | TZ: IST (UTC+05:30)
+           • System Uptime : 0d 0h 5m 30s (330000 ms)
 ================================================================================
 ```
 
@@ -419,15 +420,16 @@ GND ──[ Switch A: C ]──[ NO ]──[ Switch B: C ]──[ NO ]── ESP
 | **Student Authenticated** | `Hi <Student Name>` (scrolling)<br>`Tap Book Tag...` | 1 short beep (100ms) | Green LED pulse | Dynamic scroll + 2.5s |
 | **Card Suspended** | `Card Suspended`<br>`Contact Admin` | 2 warning beeps (150ms) | Red LED flashes | 2.5s pause before reset |
 | **REST Mode / Empty ROM** | `ROM Empty`<br>`System Rest Mode` | 2 warning beeps (150ms) | Red LED flashes | 3.0s pause before reset |
-| **Book Tag Identified** | Title (non-blocking scroll), then `"Plz Put Book In / Given Place XXs"` <-> `"Shelf:X  Rack:Y / Put Book (XXs)"` | 1 confirmation beep (150ms) | Green LED ON + Target WS2812B Shelf Zone lit Green | Up to 18s (`BOOK_PLACEMENT_TIMEOUT_MS`) live switch verification |
-| **Book Kept (Switch Active)** | `Book Returned!`<br>`  Successful!` | 2 confirmation beeps (120ms) | Bright Green Zone + Green LED ON | Immediate detection -> 2.5s hold + Log `successful` |
-| **Book Not Kept (18s Timeout)** | `Warning: Book`<br>`Not Returned!` | 3 warning beeps (200ms) | Target Zone Red + Red LED | Triggered at 18s -> 3.0s hold + Log `unsuccessful` |
+| **Book Tag Identified** | Title (non-blocking scroll), then `"Plz Put Book In / Given Place XXs"` <-> `"Shelf:X  Rack:Y / Put Book (XXs)"` | 1 confirmation beep (150ms) | Green LED ON + 3 target LEDs Green + faint-white breathing gradient | Up to 18s (`BOOK_PLACEMENT_TIMEOUT_MS`) live switch verification |
+| **Wrong Switch Pressed** | Alternates every 1.5s: `"Book Placed In / Wrong Spot!"` <-> `"Move To S<S> R<R>#<slot> / SW#<id> Is Wrong!"` | Rapid pulse (220ms ON / 160ms OFF) | Red LED pulsed + All 60 LEDs blink Red (3 target LEDs Green in OFF gap) | Immediate `BOOK_WRONG_SHELF` log to `unsuccessful`; alarm continues until corrected (or 18s if target rack unwired) |
+| **Book Kept (Switch Active)** | `Book Returned!`<br>`  Successful!` | 2 confirmation beeps (120ms) | Bright Green Slot + Green LED ON | Immediate detection -> 2.5s hold + Log `successful` (notes if corrected from wrong switch) |
+| **Book Not Kept (18s Timeout)** | `Warning: Book`<br>`Not Returned!` | 3 warning beeps (200ms) | Target Slot Red + Red LED | Triggered at 18s -> 3.0s hold + Log `unsuccessful` |
 | **Book Scan -> Wrong Student ID** | `Please Tap Book`<br>`Tag (Not Stu ID)` | 2 warning pulses (180ms ON / 120ms OFF) | Red LED flashes synchronously | 2.5s hold + Log `anonymous` (renews `+18s`) |
 | **Student Scan -> Wrong Book Tag** | `Tap Student Tag`<br>`First! (NotBook)` | 2 warning pulses (180ms ON / 120ms OFF) | Red LED flashes synchronously | 2.5s hold + Log `anonymous` |
 | **Emergency Alarm** | `Unrecognized ID`<br>`Access Denied!` / `Unknown Book Tag` | Rapid 10-pulse siren (100ms ON / 100ms OFF) | Red LED rapid strobe | 2.0s alarm + 1.2s read time + Log `anonymous` |
 | **Inactivity Timeout** | `Session Expired`<br>`Please Try Again` | 2 warning pulses (180ms ON / 120ms OFF) | Red LED flashes synchronously | Triggered after 18s inactivity + Log `anonymous` |
 | **Step 2 Retry (Renew)** | `Hi <Name>`<br>`Tap Book Tag...` | Feedback matching scan result | Corresponding LED | Renews 18s countdown (`+18s`) |
-| **Cloud Diff Sync** | Uninterrupted (Zero LCD disruption) | Silent | Unchanged | Hot-reloaded in NVS every 20s / post-round (no reboot) |
+| **Cloud Diff Sync** | Uninterrupted (Zero LCD disruption) | Silent | Unchanged | Hot-reloaded in NVS every 15s (odd: S+B+SW, even: S only) / post-round; writes NVS only on diff |
 | **LCD Idle Sleep** | Backlight OFF | Silent | Unchanged | After 5 min idle in `WAITING_FOR_STUDENT`; wakes on tap |
 
 ---
@@ -463,18 +465,22 @@ ShelfSense synchronizes with Google Cloud Firestore (`FIREBASE_PROJECT_ID: "shel
      - `bookUID` (string, optional): Pinned uppercase Book UID (takes highest priority in mapping).
      - `active` (boolean / string / integer): Enable/disable flag (`true` = active, `false` = disabled).
      - `wiring` (string): `"SERIES_AND_C_NO"`.
-   - **Auto-Sync Cadence (20s idle interval)**:
+   - **Safe `.h` Baseline & Pin Override**:
+     - Offline boot compares `DEFAULT_LIMIT_SWITCHES[]` ([`include/shelf_mapping.h`](include/shelf_mapping.h)) vs NVS `"switches"`: if NVS is empty, loads `.h` without writing NVS; if NVS differs, **uses NVS** (keeps last cloud override while offline).
+     - Online sync validates every Firestore `pin` in 2 passes (exact `.h` matches reserve first): valid, safe, unique overrides update runtime & NVS (releasing moved old GPIOs with `pinMode(oldPin, INPUT)`); missing, unsafe (e.g. `31`), or duplicate pins fall back to `.h`'s pin so the switch stays alive.
+     - Writes to NVS **only when resolved config differs from NVS**.
+   - **Auto-Sync Cadence (15s idle interval)**:
      - **Boot sync**: Fetches all 3 (`student_names`, `book_names`, `switches_connection`).
-     - **Odd cycles (1st, 3rd, 5th…)**: Syncs all 3 (`student_names` + `book_names` + `switches_connection`).
-     - **Even cycles (2nd, 4th, 6th…)**: Syncs `student_names` + `book_names` only (switches skipped).
+     - **Odd cycles (1st, 3rd, 5th… — every 30s)**: Syncs all 3 (`student_names` + `book_names` + `switches_connection`).
+     - **Even cycles (2nd, 4th, 6th… — 15s later)**: Syncs `student_names` **only** (books & switches skipped).
 4. **`library_logs` Subcollections (`library_logs/records/{anonymous,successful,unsuccessful}`)**:
    - Parent container document `library_logs/records` is verified automatically on Core 0, hosting 3 subcollections:
      - **`library_logs/records/successful`**: Verified student logins (`STUDENT_SCAN_SUCCESS`), verified physical book returns (`BOOK_RETURNED`), and guidance completions on unwired racks (`BOOK_PROCESSED`).
-     - **`library_logs/records/unsuccessful`**: Placement timeouts where student + book were scanned but no book was placed on the target switch within 18s (`BOOK_NOT_RETURNED`).
+     - **`library_logs/records/unsuccessful`**: Immediate wrong-shelf placements (`BOOK_WRONG_SHELF`) and 18s placement timeouts (`BOOK_NOT_RETURNED`).
      - **`library_logs/records/anonymous`**: Wrong-order scans (`WRONG_TAG_ORDER`), unrecognized tags (`SECURITY_ALERT`), suspended card/book scans (`CARD_SUSPENDED`, `BOOK_SUSPENDED`), and 18s inactivity timeouts (`SESSION_TIMEOUT`).
    - **Document ID**: Generated timestamp (`YYYY-MM-DD_HHMMSS`), automatically suffixed `_1`, `_2`, ... when multiple events occur within the same second to avoid Firestore HTTP `409` document collisions.
    - **Fields**:
-     - `eventType` (string): `STUDENT_SCAN_SUCCESS`, `BOOK_RETURNED`, `BOOK_NOT_RETURNED`, `BOOK_PROCESSED`, `WRONG_TAG_ORDER`, `SECURITY_ALERT`, `CARD_SUSPENDED`, `BOOK_SUSPENDED`, `SESSION_TIMEOUT`.
+     - `eventType` (string): `STUDENT_SCAN_SUCCESS`, `BOOK_RETURNED`, `BOOK_WRONG_SHELF`, `BOOK_NOT_RETURNED`, `BOOK_PROCESSED`, `WRONG_TAG_ORDER`, `SECURITY_ALERT`, `CARD_SUSPENDED`, `BOOK_SUSPENDED`, `SESSION_TIMEOUT`.
      - `category` (string): `"successful"`, `"unsuccessful"`, or `"anonymous"`.
      - `action` (string): Human-readable event summary (e.g., `"Student Scan Successful"`, `"Book Scan & Return Successful"`, `"Book Scanned But Not Returned"`, `"Book Tag Scanned Before Student ID"`).
      - `studentName` (string): Authenticated patron name.
@@ -486,7 +492,7 @@ ShelfSense synchronizes with Google Cloud Firestore (`FIREBASE_PROJECT_ID: "shel
      - `bookScanStatus` (string): Stage result (`"SUCCESS"`, `"WAITING"`, `"SUSPENDED"`, `"UNRECOGNIZED"`, `"WRONG_ORDER"`, `"TIMEOUT"`, `"N/A"`).
      - `shelf` (integer): Assigned shelf number.
      - `rack` (integer): Assigned rack number.
-     - `returnStatus` (string): Return verification outcome (`"RETURNED_SWITCH_ACTIVE"`, `"NOT_RETURNED_TIMEOUT"`, `"GUIDANCE_ONLY_NO_SWITCH"`, `"WAITING_BOOK_SCAN"`, `"FAILED"`).
+     - `returnStatus` (string): Return verification outcome (`"RETURNED_SWITCH_ACTIVE"`, `"WRONG_SHELF_PLACED"`, `"NOT_RETURNED_TIMEOUT"`, `"GUIDANCE_ONLY_NO_SWITCH"`, `"WAITING_BOOK_SCAN"`, `"FAILED"`).
      - `switchInfo` (string): Mapped/triggered physical limit switch details (e.g., `"SW#1 (GPIO32 S1R1#1) -> PRESENT"`).
      - `timestamp` (string): Transaction completion timestamp.
      - `statusNote` (string): Full descriptive summary of what succeeded or failed.
@@ -540,8 +546,8 @@ Whenever the ESP32 is connected to Wi-Fi—even on an offline router or mobile h
 
 ShelfSense connects in `WIFI_STA` mode first before ever enabling a SoftAP:
 
-- **Credential Precedence**: Loads `"wifi_cred"` from NVS or falls back to `WIFI_SSID` / `WIFI_PASSWORD` in [`include/secrets.h`](include/secrets.h). If `secrets.h` provides a new password for the same SSID stored in NVS, the stale NVS password is automatically cleared on boot (`WiFi.persistent(false)` keeps ESP32 PHY flash untouched).
-- **Disconnect Grace & Recovery**: Brief Wi-Fi drops enter a `30000 ms` grace period (`WIFI_DISCONNECT_GRACE_PERIOD_MS`) with `15000 ms` retry intervals before launching the portal. While the portal is open, Core 0 attempts background STA reconnection every `25000 ms`—only when `WiFi.softAPgetStationNum() == 0` so active phones/PCs are never disconnected.
+- **Credential Precedence**: Loads `"wifi_cred"` from NVS first (unless that SSID appears in `WIFI_NETWORKS[]` with an updated password in [`include/secrets.h`](include/secrets.h), in which case the stale NVS entry is cleared so `secrets.h` wins). Then scans visible Wi-Fi networks once and tries in-range entries from `WIFI_NETWORKS[]` in list order (empty/`YOUR_WIFI_SSID*` placeholders are automatically skipped; legacy `WIFI_SSID` / `WIFI_PASSWORD` macros alias entry `0`). `WiFi.persistent(false)` keeps ESP32 PHY flash untouched.
+- **Disconnect Grace & Recovery**: Brief Wi-Fi drops enter a `30000 ms` grace period (`WIFI_DISCONNECT_GRACE_PERIOD_MS`), rotating through usable `WIFI_NETWORKS[]` entries at `15000 ms` before launching the portal. While the portal is open, Core 0 round-robins across NVS + `WIFI_NETWORKS[]` every `25000 ms`—only when `WiFi.softAPgetStationNum() == 0` so active phones/PCs are never disconnected.
 - **Cross-Platform Captive Portal**: Serves `ShelfSense-Setup` on `192.168.4.1` with RFC 8910 DHCP Option 114 (`captiveApi`) and OS probe endpoints for Android, iOS/macOS, Windows, and Ubuntu/Linux (`generate_204`, `hotspot-detect.html`, `connecttest.txt`, `ncsi.txt`, `canonical.html`).
 - **LCD Provisioning Feedback**: Submitting Wi-Fi credentials displays `Credentials Recd` on the LCD, followed by `WiFi Connected! / Portal Closing` on success or `WiFi Conn Failed / Try Again...` on failure.
 
@@ -607,13 +613,16 @@ ShelfSense outputs categorized, human-readable serial logs for complete runtime 
 | `[BOOT]` | Startup diagnostics, clock frequency, free heap RAM | `[BOOT] CPU Frequency: 240 MHz \| Free Heap RAM: 184512 bytes` |
 | `[WIFI]` | Wi-Fi link status, RSSI, and IP allocation | `[WIFI] Connected! IP: 192.168.43.102 \| RSSI: -48 dBm` |
 | `[TIME]` | NTP time synchronization status | `[TIME] NTP Clock synchronized successfully: 2026-11-09 20:15:30` |
-| `[TIME-30S]` | Autonomous 30s system clock & calendar broadcast | `[TIME-30S] Full Date & Time: Monday, 09 November 2026 \| 21:35:30` |
+| `[TIME-NOW]` | On-demand IST system clock & calendar (`time now`) | `[TIME-NOW] Wednesday, 23 December 2026 \| 20:15:30 IST (08:15:30 PM)` |
+| `[ALERT]` | Wrong-shelf alarm trigger & 2s reminder | `[ALERT] WRONG SHELF / WRONG SLOT DETECTED!` |
+| `[SWITCH-ROM]` | Boot `.h` vs NVS switch comparison | `[SWITCH-ROM] NVS 'switches' differs from shelf_mapping.h — using NVS cache:` |
+| `[SWITCH-SYNC]` | Odd-cycle `switches_connection` sync, overrides & fallbacks | `[SWITCH-SYNC] OVERRIDE: SW1 pin 32 (.h) -> 17 (Firestore)` |
 | `[TASK-MANAGER]`| ESP32 Task Manager live task, memory & ROM metrics | `[TASK-MANAGER] ESP32 Task Manager report displayed: Core 0 & Core 1` |
 | `[COMMANDS-LOG]`| Command audit sync to Firestore `commands-log` | `[COMMANDS-LOG] Document sync SUCCESS! Doc ID: '2026-11-09_213500'` |
 | `[FIREBASE]` | Background authentication, token status, queue events | `[FIREBASE] Client library initialized for: esp32@shelfsense.local` |
-| `[AUTH-SYNC]` | Periodic 20s diff checks and student roster synchronization | `[AUTH-SYNC] Periodic 20s check: ROM cache and Firestore match perfectly.` |
-| `[ROM-SYNC]` | Serial countdown before the 20s Student & Book ROM sync | `[ROM-SYNC] Updating Student & Book ROM in 18s...` (`18,15,13,8,5,4,3,2,1`) |
-| `[BOOK-SYNC]` | Book catalog synchronization and switch mapping pass | `[BOOK-SYNC] 10 books synced and mapped to physical limit switches.` |
+| `[AUTH-SYNC]` | Every-15s diff checks and student roster synchronization | `[AUTH-SYNC] ROM cache matches Firestore. No changes.` |
+| `[ROM-SYNC]` | Serial countdown before the 15s auto-sync cycle | `[ROM-SYNC] Updating Student, Book & Switch ROM in 13s...` (`13,10,8,5,4,3,2,1`) |
+| `[BOOK-SYNC]` | Odd-cycle book catalog synchronization & wipe guards | `[BOOK-SYNC] 10 books synced and mapped to physical limit switches.` |
 | `[PENDING-TASKS]` | Pending background tasks, timers & queues report (`pending`) | `[PENDING-TASKS] Next student & book check in 14s` |
 | `[PENDING-LOGS]` | Pending offline & RAM logs queue breakdown (`pendinglogs`) | `[PENDING-LOGS] Persistent Offline Logs in ROM ('off_logs'): 1` |
 | `[FLUSH]` | Immediate pending queues/sync drain (`flushpending`) | `[FLUSH] Immediate pending flush requested!` |
@@ -662,7 +671,7 @@ ShelfSense outputs categorized, human-readable serial logs for complete runtime 
 ### 4. Card Scan Reads "Card Suspended Contact Admin"
 - **Symptoms**: Card is recognized, but access is denied.
 - **Resolution**:
-  - The student's document in the Firestore `student_names` collection has `active: false`. Set `active: true` in Firestore; ShelfSense will update within 20 seconds (or immediately on `upts`).
+  - The student's document in the Firestore `student_names` collection has `active: false`. Set `active: true` in Firestore; ShelfSense will update within 15 seconds (or immediately on `upts` / `nvs update`).
 
 ### 5. Limit Switch Always Reads `EMPTY` or `PRESENT`
 - **Symptoms**: `testswitches` or the LAN dashboard does not flip between `PRESENT` and `EMPTY` when pressing a micro switch lever.
@@ -672,10 +681,13 @@ ShelfSense outputs categorized, human-readable serial logs for complete runtime 
   - Confirm book UIDs or `(shelf, rack)` values match [`include/shelf_mapping.h`](include/shelf_mapping.h) and check `LIMIT_SW_DEBOUNCE_MS` (`50 ms`).
 
 - **Testing Checklist (Serial Monitor @ 115200)**:
-  1. Watch for `[ROM-SYNC]` countdown milestones (`18, 15, 13, 8, 5, 4, 3, 2, 1`s) during idle `20s` Firestore sync cycles.
-  2. Test wrong-tag prompts on the 16x2 I2C LCD (`"Tap Student Tag / First! (NotBook)"` and `"Please Tap Book / Tag (Not Stu ID)"`) and verify `library_logs/records/anonymous`.
-  3. Test verified return placement (`"Book Returned! / Successful!"` → `library_logs/records/successful`) vs 18s timeout (`"Warning: Book / Not Returned!"` → `library_logs/records/unsuccessful`).
-  4. Exercise `pending`, `pendinglogs`, `flushpending`, and `logsync` (`[NO LCD]`, synced to `commands-log`).
+  1. Watch for `[ROM-SYNC]` countdown milestones (`13, 10, 8, 5, 4, 3, 2, 1`s) during idle `15s` cycles (odd cycles sync S+B+SW; even cycles sync S only).
+  2. Test `time now` and `nvs update` (`[NO LCD]`, logged to `commands-log`).
+  3. Test safe switch pin override: set a valid free pin (e.g. `17`) vs an unsafe/duplicate pin (e.g. `31`) in `switches_connection` and verify `[SWITCH-SYNC] OVERRIDE` vs `.h` fallback.
+  4. Test wrong-shelf full alert (press `SW#4` when `SW#3` is targeted) → verify buzzer, red LED, full-strip red blink + 3 target green LEDs, LCD `"Book Placed In / Wrong Spot!"`, immediate `BOOK_WRONG_SHELF` doc in `library_logs/records/unsuccessful`, and clearing to `BOOK_RETURNED` in `successful` once moved to `SW#3`.
+  5. Test wrong-tag prompts on the 16x2 I2C LCD (`"Tap Student Tag / First! (NotBook)"` and `"Please Tap Book / Tag (Not Stu ID)"`) and verify `library_logs/records/anonymous`.
+  6. Test verified return placement (`"Book Returned! / Successful!"` → `library_logs/records/successful`) vs 18s timeout (`"Warning: Book / Not Returned!"` → `library_logs/records/unsuccessful`).
+  7. Exercise `pending`, `pendinglogs`, `flushpending`, and `logsync` (`[NO LCD]`, synced to `commands-log`).
 
 ---
 
@@ -689,7 +701,7 @@ ShelfSense/
 │   └── shelf_mapping.h      # 4 limit switch slots (8 series switches), 2x2 shelfZones[], and BOOK_SWITCH_MAP[]
 ├── lib/                     # Custom local libraries
 ├── src/
-│   └── main.cpp             # FreeRTOS dual-core engine, Firestore worker, NVS ROM, FSM, RFID, limit switches & LAN dashboard (6,143 lines; shared NVS/Firestore/ROM helpers, mutex-safe switch snapshots, compact PROGMEM web assets)
+│   └── main.cpp             # FreeRTOS dual-core engine, hardened 15s Firestore worker, safe switch override, wrong-shelf alert, multi-SSID Wi-Fi, 16x2 LCD & LAN dashboard (7,041 lines)
 ├── test/                    # Unit testing suites
 ├── .gitignore               # Ignores .pio, IDE cache & include/secrets.h
 ├── platformio.ini           # PlatformIO config (huge_app.csv, esp32_exception_decoder, Firebase, WiFiManager & NeoPixel)
