@@ -3506,6 +3506,7 @@ bool seedDefaultSwitchesToCloud() {
         Serial.print(F("' HTTP "));
         Serial.println(code);
       }
+      fbdo.clear();
     } else {
       allOk = false;
       Serial.print(F("[SWITCH-SYNC] Seed failed for '"));
@@ -4761,11 +4762,18 @@ static bool fetchFirestoreCollectionDocs(const char* collection, const char* log
     json.get(docsData, "documents");
     if (docsData.success && docsData.type == "array") {
       FirebaseJsonArray arr; docsData.getArray(arr);
+      size_t addedThisPage = 0;
       for (size_t i = 0; i < arr.size(); i++) {
         FirebaseJsonData item; arr.get(item, i);
         if (item.success && item.stringValue.length() > 0) {
           outDocJsons.push_back(item.stringValue);
+          addedThisPage++;
         }
+      }
+      if (arr.size() > 0 && addedThisPage < arr.size()) {
+        Serial.printf("[%s] ERROR: Only %u/%u docs extracted from page on '%s'. Aborting sync to protect NVS.\n",
+                      logTag, (unsigned)addedThisPage, (unsigned)arr.size(), collection);
+        return false;
       }
     }
   } while (pageToken.length() > 0);
@@ -4803,16 +4811,23 @@ bool compareAndSyncRoster(bool isBoot, bool &outDiffDetected) {
   }
   std::vector<String> rawDocs;
   if (!fetchFirestoreCollectionDocs(FIRESTORE_STUDENTS, "AUTH-SYNC", rawDocs)) return false;
+  size_t parseErrors = 0;
   for (auto& raw : rawDocs) {
     FirebaseJson docJson;
     if (!docJson.setJsonData(raw)) {
-      Serial.println(F("[AUTH-SYNC] WARN: Failed to parse a student document; skipping."));
+      parseErrors++;
+      Serial.println(F("[AUTH-SYNC] WARN: Failed to parse a student document."));
       continue;
     }
     String uid = extractFirestoreDocId(docJson);
     FirebaseJsonData nd; docJson.get(nd, "fields/name/stringValue");
     String name = nd.success ? nd.stringValue : ""; name.trim();
     if (uid.length() > 0 && name.length() > 0) cloudList.push_back({uid, name, parseFirestoreActiveField(docJson)});
+  }
+  if (parseErrors > 0) {
+    Serial.printf("[AUTH-SYNC] WARN: %u student doc(s) failed to parse. Aborting NVS update to avoid partial wipe!\n",
+                  (unsigned)parseErrors);
+    return false;
   }
   if (!rawDocs.empty() && cloudList.empty()) {
     Serial.println(F("[AUTH-SYNC] WARN: Firestore returned docs but 0 valid students parsed. Aborting NVS update to prevent wipe!"));
@@ -4862,10 +4877,12 @@ bool compareAndSyncBooks(bool isBoot, bool &outDiffDetected) {
   static const char* const shelfN[] = {"shelf"};
   static const char* const rackN[]  = {"rack"};
   static const char* const slotN[]  = {"slot", "switch"};
+  size_t parseErrors = 0;
   for (auto& raw : rawDocs) {
     FirebaseJson docJson;
     if (!docJson.setJsonData(raw)) {
-      Serial.println(F("[BOOK-SYNC] WARN: Failed to parse a book document; skipping."));
+      parseErrors++;
+      Serial.println(F("[BOOK-SYNC] WARN: Failed to parse a book document."));
       continue;
     }
     String uid = extractFirestoreDocId(docJson);
@@ -4880,6 +4897,11 @@ bool compareAndSyncBooks(bool isBoot, bool &outDiffDetected) {
     uint8_t slot  = parseFirestoreIntField(docJson, slotN, 2, 0, slf);
     if (!sf || !rf) Serial.printf("[BOOK-SYNC] WARN: Book %s missing shelf/rack; defaulting to 1.\n", uid.c_str());
     cloudList.push_back({uid, title, shelf, rack, slot, parseFirestoreActiveField(docJson)});
+  }
+  if (parseErrors > 0) {
+    Serial.printf("[BOOK-SYNC] WARN: %u book doc(s) failed to parse. Aborting NVS update to avoid partial wipe!\n",
+                  (unsigned)parseErrors);
+    return false;
   }
   if (!rawDocs.empty() && cloudList.empty()) {
     Serial.println(F("[BOOK-SYNC] WARN: Firestore returned docs but 0 valid books parsed. Aborting NVS update to prevent wipe!"));
@@ -4968,10 +4990,12 @@ bool compareAndSyncSwitches(bool isBoot, bool &outDiffDetected) {
   static const char* const slN[]  = {"slot"};
 
   std::vector<ParsedCloudSwitch> parsed;
+  size_t parseErrors = 0;
   for (auto& raw : rawDocs) {
     FirebaseJson docJson;
     if (!docJson.setJsonData(raw)) {
-      Serial.println(F("[SWITCH-SYNC] WARN: Failed to parse a switch document; skipping."));
+      parseErrors++;
+      Serial.println(F("[SWITCH-SYNC] WARN: Failed to parse a switch document."));
       continue;
     }
     String docId = extractFirestoreDocId(docJson);
@@ -5023,6 +5047,12 @@ bool compareAndSyncSwitches(bool isBoot, bool &outDiffDetected) {
     pcs.active = parseFirestoreActiveField(docJson);
     pcs.def = def;
     parsed.push_back(pcs);
+  }
+
+  if (parseErrors > 0) {
+    Serial.printf("[SWITCH-SYNC] WARN: %u switch doc(s) failed to parse. Aborting NVS update to avoid partial wipe!\n",
+                  (unsigned)parseErrors);
+    return false;
   }
 
   if (parsed.empty()) {
