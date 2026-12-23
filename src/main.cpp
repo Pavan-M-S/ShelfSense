@@ -1840,6 +1840,7 @@ void printAllCommandsHelp() {
     "    testinternet : Wi-Fi, DNS, HTTPS, NTP & Firebase [NO LCD] (alias: testfirebase)\n"
     "  SYSTEM & QUEUES:\n"
     "    all          : ESP32 Task Manager (Core 0/1 tasks, heap RAM, stack, ROM)\n"
+    "    time now     : Show current IST clock, calendar & uptime (alias: time) [NO LCD]\n"
     "    pending      : Pending tasks, sync flags & timers (aliases: pendingtasks, tasks) [NO LCD]\n"
     "    pendinglogs  : Offline ROM logs & RAM queues (aliases: offlogs, queues) [NO LCD]\n"
     "    flushpending : Drain logs, queue & sync (aliases: flush, runpending) [NO LCD]\n"
@@ -2582,7 +2583,34 @@ bool connectStaWithTimeout(const char* ssid, const char* pass, uint32_t timeoutM
   return false;
 }
 
-// Proactive Wi-Fi connection with fallback to hardcoded WIFI_SSID & Captive Portal
+// Returns true if a secrets.h Wi-Fi entry is configured (not empty or untouched placeholder)
+static bool isUsableWiFiSsid(const char* ssid) {
+  if (!ssid || ssid[0] == '\0') return false;
+  if (strncmp(ssid, "YOUR_WIFI_SSID", 14) == 0) return false;
+  return true;
+}
+
+// Finds index of an SSID inside WIFI_NETWORKS[] (or -1 if not present)
+static int findKnownWiFiIndex(const char* ssid) {
+  if (!ssid || ssid[0] == '\0') return -1;
+  for (size_t i = 0; i < NUM_WIFI_NETWORKS; i++) {
+    if (isUsableWiFiSsid(WIFI_NETWORKS[i].ssid) && strcmp(WIFI_NETWORKS[i].ssid, ssid) == 0) {
+      return (int)i;
+    }
+  }
+  return -1;
+}
+
+// Counts non-empty, non-placeholder entries configured in WIFI_NETWORKS[]
+static size_t countUsableWiFiNetworks() {
+  size_t count = 0;
+  for (size_t i = 0; i < NUM_WIFI_NETWORKS; i++) {
+    if (isUsableWiFiSsid(WIFI_NETWORKS[i].ssid)) count++;
+  }
+  return count;
+}
+
+// Proactive Wi-Fi connection using NVS provisioned network, secrets.h WIFI_NETWORKS[] list & Captive Portal
 void initWiFiConnection() {
   // Never start SoftAP before trying STA Wi-Fi; keep RF config in RAM so AP never persists across reboots
   WiFi.persistent(false);
@@ -2596,9 +2624,10 @@ void initWiFiConnection() {
   xSemaphoreGive(nvsMutex);
 
   bool connected = false;
+  int knownIdx = findKnownWiFiIndex(provSSID.c_str());
 
   // If secrets.h was updated for the same SSID as NVS, clear the stale NVS entry so secrets.h wins cleanly
-  if (provSSID.length() > 0 && provSSID == WIFI_SSID && provPass != WIFI_PASSWORD) {
+  if (knownIdx >= 0 && provPass != WIFI_NETWORKS[knownIdx].password) {
     Serial.println(F("[WIFI]     Detected updated password in secrets.h; clearing stale NVS Wi-Fi password..."));
     xSemaphoreTake(nvsMutex, portMAX_DELAY);
     wifiPrefs.remove("ssid");
@@ -2606,10 +2635,11 @@ void initWiFiConnection() {
     xSemaphoreGive(nvsMutex);
     provSSID = "";
     provPass = "";
+    knownIdx = -1;
   }
 
-  // 1. Try saved / provisioned Wi-Fi credentials from ROM NVS first (if distinct from secrets.h)
-  if (provSSID.length() > 0 && provSSID != WIFI_SSID) {
+  // 1. Try saved / provisioned Wi-Fi credentials from ROM NVS first (if distinct from secrets.h list)
+  if (provSSID.length() > 0 && knownIdx < 0) {
     Serial.println(F("---------------------------------------------------"));
     Serial.print(F("[WIFI]     Found provisioned credentials in ROM NVS: \""));
     Serial.print(provSSID);
@@ -2617,16 +2647,71 @@ void initWiFiConnection() {
     connected = connectStaWithTimeout(provSSID.c_str(), provPass.c_str(), 12000);
   }
 
-  // 2. Try default hardcoded network (#define WIFI_SSID in secrets.h)
+  // 2. Try configured networks from secrets.h WIFI_NETWORKS[] (scan first so out-of-range SSIDs are skipped fast)
   if (!connected) {
+    size_t usableCount = countUsableWiFiNetworks();
     Serial.println(F("---------------------------------------------------"));
-    Serial.print(F("[WIFI]     Using default network from secrets.h: \""));
-    Serial.print(WIFI_SSID);
-    Serial.println(F("\""));
-    connected = connectStaWithTimeout(WIFI_SSID, WIFI_PASSWORD, 15000);
+    Serial.print(F("[WIFI]     Checking "));
+    Serial.print(usableCount);
+    Serial.print(F(" configured network(s) from secrets.h ("));
+    Serial.print(NUM_WIFI_NETWORKS);
+    Serial.println(F(" slots total)..."));
+
+    if (usableCount > 0) {
+      int scanCount = WiFi.scanNetworks();
+      bool inRange[NUM_WIFI_NETWORKS] = {false};
+      int32_t bestRssi[NUM_WIFI_NETWORKS];
+      for (size_t i = 0; i < NUM_WIFI_NETWORKS; i++) bestRssi[i] = -127;
+
+      if (scanCount > 0) {
+        for (int s = 0; s < scanCount; s++) {
+          String foundSsid = WiFi.SSID(s);
+          int32_t rssi = WiFi.RSSI(s);
+          for (size_t i = 0; i < NUM_WIFI_NETWORKS; i++) {
+            if (isUsableWiFiSsid(WIFI_NETWORKS[i].ssid) && foundSsid == WIFI_NETWORKS[i].ssid) {
+              inRange[i] = true;
+              if (rssi > bestRssi[i]) bestRssi[i] = rssi;
+            }
+          }
+        }
+      }
+      WiFi.scanDelete();
+
+      size_t tried = 0;
+      for (size_t i = 0; i < NUM_WIFI_NETWORKS && !connected; i++) {
+        if (!isUsableWiFiSsid(WIFI_NETWORKS[i].ssid)) continue;
+        if (scanCount > 0 && !inRange[i]) {
+          Serial.print(F("[WIFI]     ["));
+          Serial.print(i + 1);
+          Serial.print(F("] \""));
+          Serial.print(WIFI_NETWORKS[i].ssid);
+          Serial.println(F("\" -> not in range (skipped)"));
+          continue;
+        }
+        tried++;
+        Serial.print(F("[WIFI]     ["));
+        Serial.print(i + 1);
+        Serial.print(F("] \""));
+        Serial.print(WIFI_NETWORKS[i].ssid);
+        if (scanCount > 0) {
+          Serial.print(F("\" -> IN RANGE ("));
+          Serial.print(bestRssi[i]);
+          Serial.println(F(" dBm)"));
+        } else {
+          Serial.println(F("\" -> trying directly (scan returned 0)"));
+        }
+        connected = connectStaWithTimeout(WIFI_NETWORKS[i].ssid, WIFI_NETWORKS[i].password, 12000);
+      }
+
+      if (!connected && tried == 0 && scanCount > 0) {
+        Serial.println(F("[WIFI]     None of the configured secrets.h SSIDs were found in range."));
+      }
+    } else {
+      Serial.println(F("[WIFI]     WARN: No usable Wi-Fi SSIDs configured in secrets.h WIFI_NETWORKS[]."));
+    }
   }
 
-  // 3. Fallback: If neither connected, start Captive Portal and display error on LCD!
+  // 3. Fallback: If none connected, start Captive Portal and display error on LCD!
   if (!connected) {
     Serial.println(F("---------------------------------------------------"));
     Serial.println(F("[WIFI]     CRITICAL: No known Wi-Fi network could be connected!"));
@@ -2907,27 +2992,42 @@ void handleWiFiProvisioning() {
       showWiFiConnectionErrorLCD();
     } else if (!manualPortalRequested && WiFi.softAPgetStationNum() == 0 &&
                (millis() - lastPortalAutoRetryTime >= PORTAL_AUTO_RETRY_INTERVAL_MS)) {
-      // No device is attached to SoftAP: silently try known Wi-Fi in background so AP closes automatically when router returns
+      // No device is attached to SoftAP: round-robin through known NVS + secrets.h networks so AP closes when any returns
       lastPortalAutoRetryTime = millis();
-      static bool tryNvsNext = false;
+      static size_t portalRetryCursor = 0;
       xSemaphoreTake(nvsMutex, portMAX_DELAY);
       String provSSID = wifiPrefs.getString("ssid", "");
       String provPass = wifiPrefs.getString("pass", "");
       xSemaphoreGive(nvsMutex);
 
-      const char* targetSsid = WIFI_SSID;
-      const char* targetPass = WIFI_PASSWORD;
-      if (tryNvsNext && provSSID.length() > 0 && provSSID != WIFI_SSID) {
-        targetSsid = provSSID.c_str();
-        targetPass = provPass.c_str();
-      }
-      tryNvsNext = !tryNvsNext;
+      bool hasDistinctNvs = (provSSID.length() > 0 && findKnownWiFiIndex(provSSID.c_str()) < 0);
+      size_t totalSlots = NUM_WIFI_NETWORKS + (hasDistinctNvs ? 1 : 0);
+      const char* targetSsid = nullptr;
+      const char* targetPass = "";
 
-      Serial.print(F("[PORTAL]   No AP clients attached; background-checking \""));
-      Serial.print(targetSsid);
-      Serial.println(F("\"..."));
-      WiFi.mode(WIFI_AP_STA);
-      WiFi.begin(targetSsid, targetPass);
+      for (size_t attempt = 0; attempt < totalSlots; attempt++) {
+        size_t slot = (portalRetryCursor + attempt) % totalSlots;
+        if (hasDistinctNvs && slot == NUM_WIFI_NETWORKS) {
+          targetSsid = provSSID.c_str();
+          targetPass = provPass.c_str();
+          portalRetryCursor = (slot + 1) % totalSlots;
+          break;
+        }
+        if (slot < NUM_WIFI_NETWORKS && isUsableWiFiSsid(WIFI_NETWORKS[slot].ssid)) {
+          targetSsid = WIFI_NETWORKS[slot].ssid;
+          targetPass = WIFI_NETWORKS[slot].password;
+          portalRetryCursor = (slot + 1) % totalSlots;
+          break;
+        }
+      }
+
+      if (targetSsid != nullptr) {
+        Serial.print(F("[PORTAL]   No AP clients attached; background-checking \""));
+        Serial.print(targetSsid);
+        Serial.println(F("\"..."));
+        WiFi.mode(WIFI_AP_STA);
+        WiFi.begin(targetSsid, targetPass);
+      }
     }
   } else {
     // Portal is not active. Monitor Wi-Fi connection health.
@@ -2940,8 +3040,26 @@ void handleWiFiProvisioning() {
         unsigned long offlineMs = millis() - wifiDisconnectedStartTime;
         if (!gracePeriodReconnectAttempted && offlineMs >= (WIFI_DISCONNECT_GRACE_PERIOD_MS / 2)) {
           gracePeriodReconnectAttempted = true;
-          Serial.println(F("[WIFI]     Still offline after 15s; trying fallback Wi-Fi reconnect..."));
-          WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+          static size_t fallbackCursor = 0;
+          const char* fbSsid = nullptr;
+          const char* fbPass = "";
+          for (size_t attempt = 0; attempt < NUM_WIFI_NETWORKS; attempt++) {
+            size_t slot = (fallbackCursor + attempt) % NUM_WIFI_NETWORKS;
+            if (isUsableWiFiSsid(WIFI_NETWORKS[slot].ssid)) {
+              fbSsid = WIFI_NETWORKS[slot].ssid;
+              fbPass = WIFI_NETWORKS[slot].password;
+              fallbackCursor = (slot + 1) % NUM_WIFI_NETWORKS;
+              break;
+            }
+          }
+          if (fbSsid != nullptr) {
+            Serial.print(F("[WIFI]     Still offline after 15s; trying fallback Wi-Fi \""));
+            Serial.print(fbSsid);
+            Serial.println(F("\"..."));
+            WiFi.begin(fbSsid, fbPass);
+          } else {
+            Serial.println(F("[WIFI]     Still offline after 15s; no usable secrets.h fallback Wi-Fi configured."));
+          }
         } else if (offlineMs >= WIFI_DISCONNECT_GRACE_PERIOD_MS) {
           Serial.println(F("[WIFI]     Wi-Fi offline > 30 seconds! Network appears unavailable."));
           startProvisioningPortal();
@@ -4195,24 +4313,48 @@ void queueCommandLog(const String& cmd,
   addDashboardLog("COMMAND", "CLI", cmdDashMsg.c_str());
 }
 
-// Periodic 30-second system clock & calendar broadcaster
+// On-demand system clock & calendar printer (triggered by Serial command 'time now')
 void printPeriodicFullTime() {
   struct tm ti;
-  Serial.println(F("\n================================================================================\n              ESP32 SYSTEM CLOCK & CALENDAR (30-SECOND UPDATE)                 \n================================================================================"));
+  Serial.println();
+  Serial.println(F("================================================================================"));
+  Serial.println(F("                  ESP32 SYSTEM CLOCK & CALENDAR (TIME NOW)                      "));
+  Serial.println(F("================================================================================"));
   if (getLocalTime(&ti, 20)) {
     char dateStr[64], t24[32], t12[32], iso[40];
     strftime(dateStr, sizeof(dateStr), "%A, %d %B %Y", &ti);
     strftime(t24, sizeof(t24), "%H:%M:%S", &ti);
     strftime(t12, sizeof(t12), "%I:%M:%S %p", &ti);
     strftime(iso, sizeof(iso), "%Y-%m-%dT%H:%M:%S+05:30", &ti);
-    Serial.printf("[TIME-30S] %s | %s IST (%s)\n           • ISO-8601: %s | Day %d of year | TZ: IST (UTC+05:30)\n",
-                  dateStr, t24, t12, iso, ti.tm_yday + 1);
+    Serial.print(F("[TIME-NOW] "));
+    Serial.print(dateStr);
+    Serial.print(F(" | "));
+    Serial.print(t24);
+    Serial.print(F(" IST ("));
+    Serial.print(t12);
+    Serial.println(F(")"));
+    Serial.print(F("           • ISO-8601      : "));
+    Serial.print(iso);
+    Serial.print(F(" | Day "));
+    Serial.print(ti.tm_yday + 1);
+    Serial.println(F(" of year | TZ: IST (UTC+05:30)"));
   } else {
-    Serial.println(F("[TIME-30S] System Clock     : NTP Synchronization Pending (pool.ntp.org)..."));
+    Serial.println(F("[TIME-NOW] System Clock    : NTP Synchronization Pending (pool.ntp.org)..."));
   }
   unsigned long s = millis() / 1000;
-  Serial.printf("           • System Uptime  : %lud %luh %lum %lus (%lu ms)\n================================================================================\n\n",
-                s / 86400, (s % 86400) / 3600, (s % 3600) / 60, s % 60, millis());
+  Serial.print(F("           • System Uptime : "));
+  Serial.print(s / 86400);
+  Serial.print(F("d "));
+  Serial.print((s % 86400) / 3600);
+  Serial.print(F("h "));
+  Serial.print((s % 3600) / 60);
+  Serial.print(F("m "));
+  Serial.print(s % 60);
+  Serial.print(F("s ("));
+  Serial.print(millis());
+  Serial.println(F(" ms)"));
+  Serial.println(F("================================================================================"));
+  Serial.println();
 }
 
 static const char* taskStateStr(eTaskState st) {
@@ -4278,7 +4420,7 @@ void dumpTaskManagerAll() {
   printROMOfflineLogsSection("    ► 'off_logs':", "        ");
   xSemaphoreTake(nvsMutex, portMAX_DELAY); String provSSID = wifiPrefs.getString("ssid", ""); xSemaphoreGive(nvsMutex);
   Serial.printf("    ► 'wifi_cred': %s\n================================================================================\n\n",
-                provSSID.length() > 0 ? provSSID.c_str() : "(fallback WIFI_SSID)");
+                provSSID.length() > 0 ? provSSID.c_str() : "(fallback secrets.h WIFI_NETWORKS list)");
 }
 
 void dumpPendingTasks(String& summaryOut) {
@@ -6088,7 +6230,7 @@ void setup() {
   // Register Wi-Fi Event Handler for diagnostic monitoring
   WiFi.onEvent(onWiFiEvent);
 
-  // Connect to provisioned Wi-Fi from NVS, or fallback to default WIFI_SSID, or launch Captive Portal
+  // Connect to provisioned Wi-Fi from NVS, or secrets.h WIFI_NETWORKS[] list, or launch Captive Portal
   initWiFiConnection();
 
   // Start NTP synchronization safely at boot
@@ -6130,6 +6272,7 @@ void setup() {
   Serial.println(F("           - 'testinternet' : Test Wi-Fi, DNS, HTTPS, NTP & Firebase [NO LCD]"));
   Serial.println(F("           System, Task Manager & Pending Tasks:"));
   Serial.println(F("           - 'all'          : ESP32 Task Manager (RAM, ROM, Core 0 & Core 1 tasks)"));
+  Serial.println(F("           - 'time now'     : Show current IST clock, calendar & uptime [NO LCD]"));
   Serial.println(F("           - 'pending'      : Show all pending background tasks, sync flags & queues [NO LCD]"));
   Serial.println(F("           - 'pendinglogs'  : Inspect pending offline ROM logs & RAM retry queues [NO LCD]"));
   Serial.println(F("           - 'flushpending' : Immediately drain pending offline logs & cloud syncs [NO LCD]"));
@@ -6190,6 +6333,10 @@ void checkSerialCommands() {
           dumpTaskManagerAll();
           actionSummary = "Executed ESP32 Task Manager: dumped dual-core status, FreeRTOS live tasks, RAM heap/stack metrics, and ROM NVS namespaces.";
           serialOutput = "[TASK-MANAGER] ESP32 Task Manager report displayed: Core 0 cloud/storage engine & Core 1 real-time UI engine workloads, live FreeRTOS task table, RAM heap breakdown, and ROM NVS namespaces ('students', 'books', 'off_logs').";
+        } else if (normCmd == "timenow" || normCmd == "time") {
+          printPeriodicFullTime();
+          actionSummary = "Displayed current ESP32 IST clock, calendar, ISO-8601 timestamp, and system uptime on Serial Monitor (no LCD output).";
+          serialOutput = "[TIME-NOW] Displayed on-demand system clock, calendar, and uptime report.";
         } else if (normCmd == "pending" || normCmd == "pendingtasks" || normCmd == "tasks") {
           dumpPendingTasks(serialOutput);
           actionSummary = "Displayed all pending background tasks, sync flags, countdown timers, upload queues, offline ROM logs & FreeRTOS task states without touching LCD.";
@@ -6332,9 +6479,19 @@ void checkSerialCommands() {
           xSemaphoreGive(nvsMutex);
           Serial.print(F("            Provisioned SSID: "));
           Serial.println(pSSID.length() > 0 ? ("\"" + pSSID + "\"") : "(none stored in NVS)");
-          Serial.print(F("            Fallback SSID   : \""));
-          Serial.print(WIFI_SSID);
-          Serial.println(F("\""));
+          Serial.print(F("            Fallback List   : "));
+          Serial.print(countUsableWiFiNetworks());
+          Serial.print(F(" configured / "));
+          Serial.print(NUM_WIFI_NETWORKS);
+          Serial.println(F(" slot(s) in secrets.h"));
+          for (size_t i = 0; i < NUM_WIFI_NETWORKS; i++) {
+            if (!isUsableWiFiSsid(WIFI_NETWORKS[i].ssid)) continue;
+            Serial.print(F("                              ["));
+            Serial.print(i + 1);
+            Serial.print(F("] \""));
+            Serial.print(WIFI_NETWORKS[i].ssid);
+            Serial.println(F("\""));
+          }
           Serial.print(F("            Captive Portal  : "));
           Serial.println(captivePortalRunning ? F("ACTIVE (\"ShelfSense-Setup\" @ 192.168.4.1)") : F("INACTIVE"));
           Serial.println(F("---------------------------------------------------"));
@@ -6463,13 +6620,6 @@ void loop() {
 
   // Poll 4 debounced book-presence limit switch slots (8 series switches, active-LOW, non-blocking)
   updateLimitSwitches();
-
-  // Periodic 30-second system clock & calendar broadcast to Serial Monitor
-  static unsigned long last30sTimePrint = 0;
-  if (millis() - last30sTimePrint >= 30000) {
-    last30sTimePrint = millis();
-    printPeriodicFullTime();
-  }
 
   // Handle clean sync completion notice from Core 0 (silent background - zero LCD interruption)
   if (cleanSyncFinished) {
