@@ -62,14 +62,8 @@
   - The student roster and library book catalog are synchronized strictly from Google Cloud Firestore (`student_names` and `book_names` collections, with full `nextPageToken` pagination) and cached in ESP32 Non-Volatile Storage (NVS / Preferences under `"students"` and `"books"` namespaces), protected by a FreeRTOS `nvsMutex` across Core 0 and Core 1. There is no hardcoded book catalog fallback.
   - Validates card and book active status locally. Suspended cards or unavailable books (`active: false`) are immediately handled on-device.
   - Automatically compares local ROM against Firestore every 20 seconds when idle (printing `[ROM-SYNC]` countdown marks at `18, 15, 13, 8, 5, 4, 3, 2, 1` seconds remaining, plus immediately after completed rounds) and hot-reloads diffs into NVS without rebooting the ESP32.
-- **Non-Blocking Book Return State Machine (`BookReturnPhase`)**:
-  - Driven on every `loop()` pass inside `WAITING_FOR_BOOK` via `handleBookReturnPhase()` (`USE_NONBLOCKING_BOOK_RETURN = 1`, with legacy `handleBookScan_blocking()` retained behind `0`):
-    - `BOOK_RETURN_GUIDANCE_SCROLL`: Scrolls long book titles (>16 chars) across row 0 of the 16x2 LCD while keeping early switch placement detection, wrong-slot warnings, and WS2812B animations active.
-    - `BOOK_RETURN_WAIT_PLACEMENT`: Runs the 18-second placement countdown (`BOOK_PLACEMENT_TIMEOUT_MS`), alternating the 16x2 LCD between `"Plz Put Book In / Given Place XXs"` and `"Shelf:X  Rack:Y / Put Book (XXs)"` (or `"Guidance (XXs)"` on unwired racks).
-    - `BOOK_RETURN_SUCCESS_HOLD` (`2.5s`) & `BOOK_RETURN_FAIL_HOLD` (`3.0s`): Holds green/red result banners and LED strip feedback non-blockingly before auto-resetting to `WAITING_FOR_STUDENT`, keeping the LAN dashboard, Captive Portal, Serial CLI, and limit switch debouncing responsive throughout.
 - **WS2812B Shelf Zone LED Guidance & Physical Limit Switches**:
   - Drives a 60-LED WS2812B strip on `GPIO 13` divided into a 2×2 shelf/rack zone layout configured in [`include/shelf_mapping.h`](include/shelf_mapping.h): **Shelf 1 (Left)** Rack 1 (`0–14`), Shelf 1 Rack 2 (`15–29`), **Shelf 2 (Right)** Rack 1 (`30–44`), and Shelf 2 Rack 2 (`45–59`), where Rack 1 is always the bottom rack and Rack 2 is above it. Strip brightness is capped at `60/255` (`LED_STRIP_BRIGHTNESS`).
-  - Highlights the target book's 3-LED slot (`BOOK_SLOT_LED_COUNT = 3` at offsets `1..3`, `6..8`, `11..13`) in solid green (or red on timeout) while rendering a smooth ~22 FPS breathing faint-white distance gradient across the remaining LEDs of that 15-LED rack (`renderBookSlotWithGradient()`).
   - Reads 4 `INPUT_PULLUP` limit switch slots (`GPIO 32`, `33`, `14`, `16` — 8 lever switches wired **2-in-series / AND** per slot) with `50 ms` debouncing (`LIMIT_SW_DEBOUNCE_MS`) to track real-time physical book slot occupancy (`LOW` = **both** switches pressed / `PRESENT`, `HIGH` = 0 or 1 pressed / `EMPTY`), mapped to cataloged books via [`include/shelf_mapping.h`](include/shelf_mapping.h).
 - **WPA2-Protected Wi-Fi Captive Portal (`ShelfSense-Setup`)**:
   - Attempts `WIFI_STA` first on boot using saved NVS credentials (`"wifi_cred"`) or `include/secrets.h` defaults (clearing stale NVS passwords if `include/secrets.h` updates the password for the same SSID). Applies a 30-second disconnect grace period (`WIFI_DISCONNECT_GRACE_PERIOD_MS = 30000`) with reconnection retries before falling back to the `ShelfSense-Setup` SoftAP (`http://192.168.4.1`). Features RFC 8910 DHCP Option 114 and OS captive-network-assistant probes, LCD credential/connection feedback, and automatic 25-second STA recovery attempts when no SoftAP clients are attached.
@@ -133,22 +127,17 @@ stateDiagram-v2
 
     BookFound --> ReturnVerify: Beep + Green LED | Resolve Switch(es) from NVS + shelf_mapping.h
 
-    state "Non-Blocking Return Phases (BookReturnPhase)" as ReturnVerify {
-        [*] --> GuidanceScroll: BOOK_RETURN_GUIDANCE_SCROLL (16x2 LCD Title Scroll + Green Slot LEDs)
-        GuidanceScroll --> ReturnSuccess: Early Target Switch ACTIVE (LOW)
-        GuidanceScroll --> WaitPlacement: Title Scroll Complete -> Start 18s Placement Timer
-        WaitPlacement --> ReturnSuccess: Target Switch ACTIVE (LOW)
-        WaitPlacement --> GuidanceComplete: 18s Elapsed (Unwired Rack -> BOOK_PROCESSED)
-        WaitPlacement --> ReturnFailed: 18s Timeout (Wired Switch Still EMPTY)
+    state "Return Placement Verification (18s Window)" as ReturnVerify {
+        [*] --> HighlightZone: Light Target WS2812B Zone Green
+        HighlightZone --> WaitSwitch: Show "Plz Put Book In / Given Place XXs" & "Shelf:X Rack:Y"
+        WaitSwitch --> ReturnSuccess: Target Switch goes ACTIVE (LOW)
+        WaitSwitch --> ReturnFailed: 18s Timeout (Switch still EMPTY)
     }
 
-    ReturnSuccess --> SuccessHold: BOOK_RETURN_SUCCESS_HOLD (2.5s Green Hold + Log successful)
-    ReturnFailed --> FailHold: BOOK_RETURN_FAIL_HOLD (3.0s Red Hold + Log unsuccessful)
-    GuidanceComplete --> PostRoundTrigger: Clear LEDs + Log successful
-    SuccessHold --> PostRoundTrigger
-    FailHold --> PostRoundTrigger
+    ReturnSuccess --> PostRoundTrigger: LCD "Book Returned! / Successful!" + Green Buzz -> Log successful
+    ReturnFailed --> PostRoundTrigger: Red Zone + LCD "Warning: Book / Not Returned!" -> Log unsuccessful
 
-    PostRoundTrigger --> WaitingForStudent: resetSystem() -> BOOK_RETURN_IDLE & Trigger Background Sync
+    PostRoundTrigger --> WaitingForStudent: Auto-Reset & Trigger Immediate Background Cloud Sync
 ```
 
 ---
@@ -166,11 +155,8 @@ stateDiagram-v2
   - Scans where the student scanned both cards but never placed the book within the 18s window (`BOOK_NOT_RETURNED`) write to `library_logs/records/unsuccessful`.
   - Wrong-order scans (`WRONG_TAG_ORDER`), unrecognized tags (`SECURITY_ALERT`), suspended credentials (`CARD_SUSPENDED`/`BOOK_SUSPENDED`), and inactivity timeouts (`SESSION_TIMEOUT`) write to `library_logs/records/anonymous`.
 - **Non-Blocking Return & Session Timers (`18s` Scan / `18s` Placement)**:
-  - Inactivity during book scanning (`SESSION_TIMEOUT_MS = 18000`, guarded by `bookReturnPhase == BOOK_RETURN_IDLE`) triggers an alert, logs to `anonymous`, and resets to standby; wrong-card retries renew `+18s`.
-  - After scanning a valid book, ShelfSense resolves the mapped limit switch(es) from NVS + `shelf_mapping.h` and runs the non-blocking `BookReturnPhase` state machine:
-    1. `BOOK_RETURN_GUIDANCE_SCROLL`: Displays `"Shelf:X  Rack:Y"` on row 1 while scrolling long book titles (>16 chars) across row 0 of the 16x2 LCD, checking switches and animating the 3-LED book slot + faint-white rack gradient (~22 FPS).
-    2. `BOOK_RETURN_WAIT_PLACEMENT`: Counts down `BOOK_PLACEMENT_TIMEOUT_MS` (`18s`), alternating the 16x2 LCD between `"Plz Put Book In / Given Place XXs"` and `"Shelf:X  Rack:Y / Put Book (XXs)"` (or `"Guidance (XXs)"` if no switch is wired), confirming `"Book Returned! / Successful!"` the instant the switch goes `LOW` (`BOOK_RETURN_SUCCESS_HOLD`, `2.5s`) or triggering a Red warning `"Warning: Book / Not Returned!"` on timeout (`BOOK_RETURN_FAIL_HOLD`, `3.0s`).
-  - Because `loop()` drives every phase without blocking, the LAN dashboard, Captive Portal, Serial CLI, limit switch debouncing, and RFID scanning remain active throughout.
+  - Inactivity during book scanning (`SESSION_TIMEOUT_MS = 18000`) triggers an alert, logs to `anonymous`, and resets to standby; wrong-card retries renew `+18s`.
+  - After scanning a valid book (`BOOK_PLACEMENT_TIMEOUT_MS = 18000`), ShelfSense checks NVS + `shelf_mapping.h` to resolve the mapped limit switch(es) for that book's `(shelf, rack)`, scrolls the title non-blockingly while cycling `"Plz Put Book In / Given Place XXs"` and `"Shelf:X  Rack:Y / Put Book (XXs)"`, confirms `"Book Returned! / Successful!"` the instant the switch goes `LOW`, or triggers a Red warning `"Warning: Book / Not Returned!"` if `18s` elapse without placement.
 
 ---
 
@@ -240,7 +226,7 @@ Only LED, strip, and buzzer commands show test status on the 16x2 LCD (`[LCD ON]
 | `clrsw` *(aliases: `clrswitch`, `clrswitches`)* | **Clear Switch ROM**: Erases the switch connections cache (`"switches"` namespace) from persistent ROM. Students, books, and offline logs remain intact. |
 | `clruptsw` *(aliases: `clruptswitch`, `clruptswitches`)* | **Fresh Sync Switches**: Clears the switch cache and immediately downloads a fresh `switches_connection` config from Firestore without reboot. |
 
-### 5. Wi-Fi & Captive Portal Commands
+### 4. Wi-Fi & Captive Portal Commands
 | Command | Action & Behavior |
 | :--- | :--- |
 | `wifi` | **Inspect Wi-Fi Status**: Displays current Wi-Fi mode, SSID, IP address, RSSI, and provisioned credentials status in `"wifi_cred"` NVS. |
@@ -368,13 +354,7 @@ Whenever any command (`all`, `rom`, `clr`, `upt`, `clrupt`, etc.) is received in
 | **SCL** | `GPIO 22` | Hardware I2C | Wire Clock line |
 
 > [!TIP]
-> The default I2C address is usually `0x27` (or `0x3F`). ShelfSense includes an automatic bus scanner at boot (`0x01`–`0x7F`). Adjust the blue potentiometer on the backpack module to calibrate display contrast.
-
-**How ShelfSense Uses the 16x2 LCD (`LCD_COLUMNS = 16`, `LCD_ROWS = 2`)**:
-- **Anti-Flicker Padded Writes**: Updates use `lcdWriteScreen16x2()` and `lcdWriteRowPadded()` (padding each line to 16 characters with spaces instead of calling `lcd.clear()`), keeping the HD44780 display and live LAN LCD mirror (`lastLcdLine1` / `lastLcdLine2`) crisp without blanking glitches.
-- **Adaptive Non-Blocking Title Scroll**: Book titles or student names longer than 16 characters automatically scroll smoothly across Row 0 (`140 ms` for >45 chars, `170 ms` for >25 chars, `210 ms` otherwise) while Row 1 holds `"Shelf:X  Rack:Y"` or `"Tap Book Tag... "`.
-- **Alternating 2-Line Placement Countdown**: During `BOOK_RETURN_WAIT_PLACEMENT`, the 16x2 LCD alternates every 2 seconds between `"Plz Put Book In / Given Place XXs"` and `"Shelf:X  Rack:Y / Put Book (XXs)"` (or `"Guidance (XXs)"` on racks without wired switches).
-- **Mid-Return Alert Recovery & Auto-Dim**: If an invalid, suspended, or student tag is scanned during active book placement, the 16x2 LCD displays the alert briefly and immediately restores the active book's title/shelf guidance without resetting the session. In idle `WAITING_FOR_STUDENT`, the backlight dims after 5 minutes (`300000 ms`) and wakes immediately on card tap.
+> The default I2C address is usually `0x27` (or `0x3F`). ShelfSense includes an automatic bus scanner at boot. Adjust the blue potentiometer on the backpack module to calibrate display contrast.
 
 ### 3. Status Indicators (Buzzer & Dual LEDs)
 
@@ -391,7 +371,7 @@ Whenever any command (`all`, `rom`, `clr`, `upt`, `clrupt`, etc.) is received in
 
 | Strip Pin | Connection | ESP32 / Power | Notes |
 | :--- | :--- | :--- | :--- |
-| **DIN (Data)** | Data Input | `GPIO 13` | Configurable (`LED_STRIP_PIN`), 4 zones configured in `shelfZones[]`: `0–14` (Shelf 1 Rack 1), `15–29` (Shelf 1 Rack 2), `30–44` (Shelf 2 Rack 1), `45–59` (Shelf 2 Rack 2); `renderBookSlotWithGradient()` lights 3 target book LEDs + breathing faint-white gradient |
+| **DIN (Data)** | Data Input | `GPIO 13` | Configurable (`LED_STRIP_PIN`), 4 zones configured in `shelfZones[]`: `0–14` (Shelf 1 Rack 1), `15–29` (Shelf 1 Rack 2), `30–44` (Shelf 2 Rack 1), `45–59` (Shelf 2 Rack 2) |
 | **5V (VCC)** | Power Rail | External `5V` / MB102 | Brightness capped at `60/255` (`LED_STRIP_BRIGHTNESS`) |
 | **GND** | Ground | `GND` | Must share a common ground with ESP32 |
 
@@ -439,9 +419,9 @@ GND ──[ Switch A: C ]──[ NO ]──[ Switch B: C ]──[ NO ]── ESP
 | **Student Authenticated** | `Hi <Student Name>` (scrolling)<br>`Tap Book Tag...` | 1 short beep (100ms) | Green LED pulse | Dynamic scroll + 2.5s |
 | **Card Suspended** | `Card Suspended`<br>`Contact Admin` | 2 warning beeps (150ms) | Red LED flashes | 2.5s pause before reset |
 | **REST Mode / Empty ROM** | `ROM Empty`<br>`System Rest Mode` | 2 warning beeps (150ms) | Red LED flashes | 3.0s pause before reset |
-| **Book Tag Identified** | **Phase 1 (`GUIDANCE_SCROLL`)**: Row 0 scrolls title (`>16` chars), Row 1 shows `Shelf:X  Rack:Y`<br>**Phase 2 (`WAIT_PLACEMENT`)**: Alternates `Plz Put Book In / Given Place XXs` <-> `Shelf:X  Rack:Y / Put Book (XXs)` (or `Guidance (XXs)`) | 1 confirmation beep (150ms) | Green LED ON + 3 target book LEDs Green + breathing white rack gradient | Scroll + 18s (`BOOK_PLACEMENT_TIMEOUT_MS`) non-blocking switch verification |
-| **Book Kept (Switch Active)** | `Book Returned!`<br>`  Successful!` | 2 confirmation beeps (120ms) | Bright Green slot + Green LED ON | Immediate detection -> `2.5s` `SUCCESS_HOLD` + Log `successful` |
-| **Book Not Kept (18s Timeout)** | `Warning: Book`<br>`Not Returned!` | 3 warning beeps (200ms) | Target slot Red + Red LED | Triggered at 18s -> `3.0s` `FAIL_HOLD` + Log `unsuccessful` |
+| **Book Tag Identified** | Title (non-blocking scroll), then `"Plz Put Book In / Given Place XXs"` <-> `"Shelf:X  Rack:Y / Put Book (XXs)"` | 1 confirmation beep (150ms) | Green LED ON + Target WS2812B Shelf Zone lit Green | Up to 18s (`BOOK_PLACEMENT_TIMEOUT_MS`) live switch verification |
+| **Book Kept (Switch Active)** | `Book Returned!`<br>`  Successful!` | 2 confirmation beeps (120ms) | Bright Green Zone + Green LED ON | Immediate detection -> 2.5s hold + Log `successful` |
+| **Book Not Kept (18s Timeout)** | `Warning: Book`<br>`Not Returned!` | 3 warning beeps (200ms) | Target Zone Red + Red LED | Triggered at 18s -> 3.0s hold + Log `unsuccessful` |
 | **Book Scan -> Wrong Student ID** | `Please Tap Book`<br>`Tag (Not Stu ID)` | 2 warning pulses (180ms ON / 120ms OFF) | Red LED flashes synchronously | 2.5s hold + Log `anonymous` (renews `+18s`) |
 | **Student Scan -> Wrong Book Tag** | `Tap Student Tag`<br>`First! (NotBook)` | 2 warning pulses (180ms ON / 120ms OFF) | Red LED flashes synchronously | 2.5s hold + Log `anonymous` |
 | **Emergency Alarm** | `Unrecognized ID`<br>`Access Denied!` / `Unknown Book Tag` | Rapid 10-pulse siren (100ms ON / 100ms OFF) | Red LED rapid strobe | 2.0s alarm + 1.2s read time + Log `anonymous` |
@@ -709,7 +689,7 @@ ShelfSense/
 │   └── shelf_mapping.h      # 4 limit switch slots (8 series switches), 2x2 shelfZones[], and BOOK_SWITCH_MAP[]
 ├── lib/                     # Custom local libraries
 ├── src/
-│   └── main.cpp             # FreeRTOS dual-core engine, Firestore worker, NVS ROM, FSM + non-blocking BookReturnPhase state machine, RFID, 16x2 LCD, limit switches & LAN dashboard (6,589 lines)
+│   └── main.cpp             # FreeRTOS dual-core engine, Firestore worker, NVS ROM, FSM, RFID, limit switches & LAN dashboard (6,143 lines; shared NVS/Firestore/ROM helpers, mutex-safe switch snapshots, compact PROGMEM web assets)
 ├── test/                    # Unit testing suites
 ├── .gitignore               # Ignores .pio, IDE cache & include/secrets.h
 ├── platformio.ini           # PlatformIO config (huge_app.csv, esp32_exception_decoder, Firebase, WiFiManager & NeoPixel)

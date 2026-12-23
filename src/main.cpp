@@ -344,45 +344,6 @@ volatile bool cleanSyncFailed = false;
 // System REST mode flag: set via serial command 'clr'; pauses periodic auto-sync until 'upt', 'upts', 'uptb', 'clrupt' etc. is executed
 volatile bool systemRestMode = false;
 
-// Toggle non-blocking book return state machine (1 = non-blocking, 0 = legacy blocking)
-#define USE_NONBLOCKING_BOOK_RETURN 1
-
-// Non-blocking Book Return Sub-State Machine (runs within WAITING_FOR_BOOK)
-enum BookReturnPhase {
-  BOOK_RETURN_IDLE,              // Not in book return flow
-  BOOK_RETURN_GUIDANCE_SCROLL,   // Scrolling book title on LCD
-  BOOK_RETURN_WAIT_PLACEMENT,    // Waiting for book on switch (18s timeout)
-  BOOK_RETURN_SUCCESS_HOLD,      // Book placed - showing success (2.5s)
-  BOOK_RETURN_FAIL_HOLD          // Timeout - showing failure (3s)
-};
-
-BookReturnPhase bookReturnPhase = BOOK_RETURN_IDLE;
-unsigned long bookReturnPhaseStartMs = 0;
-unsigned long bookReturnAnimOriginMs = 0;
-char bookReturnTitle[128] = "";
-char bookReturnUID[32] = "";
-uint8_t bookReturnShelf = 0;
-uint8_t bookReturnRack = 0;
-char bookReturnShelfLine[24] = "";
-int bookReturnTargetZone = -1;
-uint8_t bookReturnTargetSlot = 0;
-int bookReturnTargetSwIndices[MAX_LIMIT_SWITCHES];
-size_t bookReturnTargetSwCount = 0;
-bool bookReturnExactMatch = false;
-bool bookReturnHasSwitches = false;
-bool bookReturnInitialAllPresent[MAX_LIMIT_SWITCHES] = {false};
-bool bookReturnWrongSwitchWarned[MAX_LIMIT_SWITCHES] = {false};
-bool bookReturnSawEmptyForTarget[MAX_LIMIT_SWITCHES] = {false};
-bool bookReturnIsTargetSwitch[MAX_LIMIT_SWITCHES] = {false};
-int bookReturnScrollStep = 0;
-int bookReturnTotalScrollSteps = 0;
-int bookReturnScrollSpeedMs = 0;
-unsigned long bookReturnTitlePauseEndMs = 0;
-bool bookReturnTitleFinalHoldStarted = false;
-unsigned long bookReturnLastTitleScrollMs = 0;
-unsigned long bookReturnLastStripAnimMs = 0;
-unsigned long bookReturnLastCountdownSecShown = 999UL;
-
 // LCD Backlight Auto-Dim / Sleep Timer (5-minute inactivity in WAITING_FOR_STUDENT)
 #define LCD_BACKLIGHT_TIMEOUT_MS  300000  // 5-minute inactivity timer (300,000 ms)
 unsigned long lastUserActivityTime = 0;
@@ -843,9 +804,6 @@ void stopProvisioningPortal();
 void initWiFiConnection();
 void handleWiFiProvisioning();
 void resetSystem(bool showSplash = true);
-void handleBookReturnPhase();
-void handleGuidanceScrollPhase(unsigned long nowMs);
-void handleWaitPlacementPhase(unsigned long nowMs);
 uint32_t stripColor(uint8_t r, uint8_t g, uint8_t b);
 void clearLedStrip();
 int findShelfZoneIndex(uint8_t shelf, uint8_t rack);
@@ -1807,11 +1765,6 @@ void displayBookLocationGuidance(const char* title, uint8_t shelf, uint8_t rack)
 // Restores the normal LCD screen after a hardware indicator test (LED / Buzzer / Strip)
 void restoreLcdAfterTest() {
   if (currentState == WAITING_FOR_BOOK) {
-    if (bookReturnPhase != BOOK_RETURN_IDLE) {
-      bookReturnLastCountdownSecShown = 999UL;
-      lcdWriteScreen16x2(bookReturnTitle, bookReturnShelfLine);
-      return;
-    }
     sessionStartTime = millis();
     lastSessionSecondLogged = 0;
     char waitLine1[32];
@@ -2965,7 +2918,6 @@ void handleWiFiProvisioning() {
 void resetSystem(bool showSplash) {
   SystemState previousState = currentState;
   currentState = WAITING_FOR_STUDENT;
-  bookReturnPhase = BOOK_RETURN_IDLE;
   sessionStartTime = 0; // Reset session inactivity timer
   lastSessionSecondLogged = 0;
 
@@ -3986,7 +3938,6 @@ void clearActiveSessionStateOnly() {
   activeLoginTime[0]   = '\0';
   sessionStartTime     = 0;
   lastSessionSecondLogged = 0;
-  bookReturnPhase      = BOOK_RETURN_IDLE;
   currentState         = WAITING_FOR_STUDENT;
   digitalWrite(RED_LED_PIN, LOW);
   digitalWrite(GREEN_LED_PIN, LOW);
@@ -5028,595 +4979,8 @@ void resolveReturnSwitches(const char* bookUid, uint8_t shelf, uint8_t rack,
   portEXIT_CRITICAL(&limitSwMux);
 }
 
-// =========================================================================================
-// NON-BLOCKING BOOK RETURN STATE MACHINE HELPERS
-// =========================================================================================
-
-static void completeBookReturnSuccess(int placedSwitchIdx) {
-  LimitSwitchSlot swCopy;
-  memset(&swCopy, 0, sizeof(swCopy));
-  portENTER_CRITICAL(&limitSwMux);
-  if (placedSwitchIdx >= 0 && (size_t)placedSwitchIdx < activeLimitSwitchCount &&
-      (size_t)placedSwitchIdx < MAX_LIMIT_SWITCHES) {
-    swCopy = limitSwitches[placedSwitchIdx];
-  }
-  portEXIT_CRITICAL(&limitSwMux);
-
-  // SUCCESSFUL RETURN: Limit switch went active -> Book kept cleanly!
-  Serial.print(F("[RETURN]   BOOK RETURNED SUCCESSFULLY! Verified on SW#"));
-  Serial.print(swCopy.id);
-  Serial.print(F(" (GPIO"));
-  Serial.print(swCopy.pin);
-  Serial.print(F(" | S"));
-  Serial.print(swCopy.shelf);
-  Serial.print(F(" R"));
-  Serial.print(swCopy.rack);
-  Serial.print(F(" Slot"));
-  Serial.print(swCopy.slot);
-  Serial.println(F(")"));
-
-  char okNote[192];
-  snprintf(okNote, sizeof(okNote), "Student scan + Book scan + Return successful: \"%.56s\" placed at Shelf %u, Rack %u (SW#%u Slot %u PRESENT)",
-           bookReturnTitle, (unsigned int)bookReturnShelf, (unsigned int)bookReturnRack,
-           (unsigned int)swCopy.id, (unsigned int)swCopy.slot);
-  char okSwInfo[64];
-  snprintf(okSwInfo, sizeof(okSwInfo), "SW#%u (GPIO%u S%uR%u#%u) -> PRESENT",
-           (unsigned int)swCopy.id,
-           (unsigned int)swCopy.pin,
-           (unsigned int)swCopy.shelf,
-           (unsigned int)swCopy.rack,
-           (unsigned int)swCopy.slot);
-
-  // Dispatch immediately to Firestore 'library_logs/records/successful'
-  queueFirestoreLog("BOOK_RETURNED",
-                    activeStudentName,
-                    activeStudentUID,
-                    activeLoginTime,
-                    bookReturnTitle,
-                    bookReturnUID,
-                    bookReturnShelf,
-                    bookReturnRack,
-                    okNote,
-                    FIRESTORE_COL_SUCCESSFUL,
-                    "Book Scan & Return Successful",
-                    "SUCCESS",
-                    "SUCCESS",
-                    "RETURNED_SWITCH_ACTIVE",
-                    okSwInfo);
-
-  renderBookSlotWithGradient(bookReturnTargetZone, bookReturnTargetSlot, stripColor(0, 255, 0), 0);
-  showMessage("Book Returned!  ", "  Successful!   ");
-  delay(25);
-  indicateSuccess(2, 120);
-  delay(15);
-  lcdWriteScreen16x2("Book Returned!  ", "  Successful!   ");
-  lcd.backlight();
-  digitalWrite(GREEN_LED_PIN, HIGH);
-
-  bookReturnPhase = BOOK_RETURN_SUCCESS_HOLD;
-  bookReturnPhaseStartMs = millis();
-  bookReturnLastStripAnimMs = bookReturnPhaseStartMs;
-}
-
-static void completeBookReturnTimeout() {
-  if (!bookReturnHasSwitches) {
-    // No wired switch on this shelf/rack -> complete guidance cleanly to 'successful' after 18s
-    char note[192];
-    snprintf(note, sizeof(note), "Student & book scan successful; guided \"%.64s\" to Shelf %u, Rack %u (no switch configured)",
-             bookReturnTitle, (unsigned int)bookReturnShelf, (unsigned int)bookReturnRack);
-    queueFirestoreLog("BOOK_PROCESSED",
-                      activeStudentName,
-                      activeStudentUID,
-                      activeLoginTime,
-                      bookReturnTitle,
-                      bookReturnUID,
-                      bookReturnShelf,
-                      bookReturnRack,
-                      note,
-                      FIRESTORE_COL_SUCCESSFUL,
-                      "Book Scan & Guidance Successful",
-                      "SUCCESS",
-                      "SUCCESS",
-                      "GUIDANCE_ONLY_NO_SWITCH",
-                      "No switch configured for rack");
-    clearLedStrip();
-    digitalWrite(GREEN_LED_PIN, LOW);
-    triggerPostRoundSync = true;
-    Serial.println(F("[AUTH-SYNC] Completed guidance round (unwired rack). Scheduled background sync."));
-    resetSystem(true);
-    bookReturnPhase = BOOK_RETURN_IDLE;
-    return;
-  }
-
-  LimitSwitchSlot firstSw;
-  memset(&firstSw, 0, sizeof(firstSw));
-  portENTER_CRITICAL(&limitSwMux);
-  if (bookReturnTargetSwCount > 0 && bookReturnTargetSwIndices[0] >= 0 &&
-      (size_t)bookReturnTargetSwIndices[0] < activeLimitSwitchCount &&
-      (size_t)bookReturnTargetSwIndices[0] < MAX_LIMIT_SWITCHES) {
-    firstSw = limitSwitches[bookReturnTargetSwIndices[0]];
-  }
-  portEXIT_CRITICAL(&limitSwMux);
-
-  // UNSUCCESSFUL RETURN: Wait timer expired and book was NOT kept on the switch!
-  Serial.print(F("[WARN]     RETURN FAILED! Student \""));
-  Serial.print(activeStudentName);
-  Serial.print(F("\" scanned \""));
-  Serial.print(bookReturnTitle);
-  Serial.print(F("\" but did NOT place it on Shelf "));
-  Serial.print(bookReturnShelf);
-  Serial.print(F(", Rack "));
-  Serial.print(bookReturnRack);
-  Serial.print(F(" within "));
-  Serial.print(BOOK_PLACEMENT_TIMEOUT_MS / 1000);
-  Serial.println(F("s!"));
-
-  char failNote[192];
-  snprintf(failNote, sizeof(failNote),
-           "Student scan + Book scan succeeded, but \"%.48s\" NOT kept on Shelf %u, Rack %u within %us (SW#%u stayed EMPTY)",
-           bookReturnTitle, (unsigned int)bookReturnShelf, (unsigned int)bookReturnRack,
-           (unsigned int)(BOOK_PLACEMENT_TIMEOUT_MS / 1000),
-           (unsigned int)firstSw.id);
-  char failSwInfo[64];
-  snprintf(failSwInfo, sizeof(failSwInfo), "SW#%u (GPIO%u S%uR%u#%u) -> EMPTY (18s Timeout)",
-           (unsigned int)firstSw.id,
-           (unsigned int)firstSw.pin,
-           (unsigned int)firstSw.shelf,
-           (unsigned int)firstSw.rack,
-           (unsigned int)firstSw.slot);
-
-  // Dispatch immediately to Firestore 'library_logs/records/unsuccessful'
-  queueFirestoreLog("BOOK_NOT_RETURNED",
-                    activeStudentName,
-                    activeStudentUID,
-                    activeLoginTime,
-                    bookReturnTitle,
-                    bookReturnUID,
-                    bookReturnShelf,
-                    bookReturnRack,
-                    failNote,
-                    FIRESTORE_COL_UNSUCCESSFUL,
-                    "Book Scanned But Not Returned",
-                    "SUCCESS",
-                    "SUCCESS",
-                    "NOT_RETURNED_TIMEOUT",
-                    failSwInfo);
-  addDashboardLog("ERROR", "NOT_RETURNED", failNote);
-
-  digitalWrite(GREEN_LED_PIN, LOW);
-  renderBookSlotWithGradient(bookReturnTargetZone, bookReturnTargetSlot, stripColor(255, 0, 0), 0);
-
-  showMessage("Warning: Book   ", "Not Returned!   ");
-  delay(25);
-  for (int i = 0; i < 3; i++) {
-    digitalWrite(RED_LED_PIN, HIGH);
-    digitalWrite(BUZZER_PIN, HIGH);
-    delay(200);
-    digitalWrite(RED_LED_PIN, LOW);
-    digitalWrite(BUZZER_PIN, LOW);
-    if (i < 2) delay(150);
-  }
-  delay(15);
-  lcdWriteScreen16x2("Warning: Book   ", "Not Returned!   ");
-  lcd.backlight();
-
-  bookReturnPhase = BOOK_RETURN_FAIL_HOLD;
-  bookReturnPhaseStartMs = millis();
-  bookReturnLastStripAnimMs = bookReturnPhaseStartMs;
-}
-
-static bool checkBookReturnSwitches() {
-  size_t liveSwCount = 0;
-  portENTER_CRITICAL(&limitSwMux);
-  liveSwCount = activeLimitSwitchCount;
-  if (liveSwCount > MAX_LIMIT_SWITCHES) liveSwCount = MAX_LIMIT_SWITCHES;
-  portEXIT_CRITICAL(&limitSwMux);
-
-  // Check immediately if any target switch became active (book placed!)
-  if (bookReturnHasSwitches) {
-    for (size_t k = 0; k < bookReturnTargetSwCount; k++) {
-      int swIdx = bookReturnTargetSwIndices[k];
-      if (swIdx < 0 || (size_t)swIdx >= liveSwCount) continue;
-      bool isNowPresent = false;
-      portENTER_CRITICAL(&limitSwMux);
-      isNowPresent = limitSwitches[swIdx].present;
-      portEXIT_CRITICAL(&limitSwMux);
-
-      if (!isNowPresent) {
-        bookReturnSawEmptyForTarget[k] = true;
-      }
-      if (isNowPresent && bookReturnSawEmptyForTarget[k]) {
-        completeBookReturnSuccess(swIdx);
-        return true;
-      }
-    }
-  }
-
-  // Warn in Serial/Dashboard if patron places the book on a switch belonging to another shelf/rack
-  for (size_t i = 0; i < liveSwCount; i++) {
-    if (bookReturnIsTargetSwitch[i] || bookReturnWrongSwitchWarned[i]) continue;
-    bool swActive = false;
-    bool nowOther = false;
-    uint8_t swId = 0, swShelf = 0, swRack = 0;
-    portENTER_CRITICAL(&limitSwMux);
-    swActive = limitSwitches[i].active;
-    nowOther = limitSwitches[i].present;
-    swId = limitSwitches[i].id;
-    swShelf = limitSwitches[i].shelf;
-    swRack = limitSwitches[i].rack;
-    portEXIT_CRITICAL(&limitSwMux);
-
-    if (!swActive) continue;
-    if (!bookReturnInitialAllPresent[i] && nowOther) {
-      bookReturnWrongSwitchWarned[i] = true;
-      Serial.print(F("[WARN]     Book placed on WRONG switch SW#"));
-      Serial.print(swId);
-      Serial.print(F(" (S"));
-      Serial.print(swShelf);
-      Serial.print(F(" R"));
-      Serial.print(swRack);
-      Serial.print(F(") instead of S"));
-      Serial.print(bookReturnShelf);
-      Serial.print(F(" R"));
-      Serial.println(bookReturnRack);
-      char wMsg[96];
-      snprintf(wMsg, sizeof(wMsg), "Wrong slot pressed: SW#%u (S%uR%u), expected S%uR%u",
-               (unsigned int)swId, (unsigned int)swShelf,
-               (unsigned int)swRack, (unsigned int)bookReturnShelf, (unsigned int)bookReturnRack);
-      addDashboardLog("SENSOR", "WRONG-SLOT", wMsg);
-    }
-  }
-
-  return false;
-}
-
-void handleGuidanceScrollPhase(unsigned long nowMs) {
-  if (checkBookReturnSwitches()) return;
-
-  bool titlePhaseDone = false;
-  if (bookReturnTotalScrollSteps == 0) {
-    if (nowMs >= bookReturnTitlePauseEndMs) {
-      titlePhaseDone = true;
-    }
-  } else {
-    if (bookReturnScrollStep == 0) {
-      if (nowMs >= bookReturnTitlePauseEndMs) {
-        bookReturnScrollStep = 1;
-        bookReturnLastTitleScrollMs = nowMs;
-        char frame[17];
-        strncpy(frame, bookReturnTitle + bookReturnScrollStep, 16);
-        frame[16] = '\0';
-        lcdWriteRowPadded(0, frame);
-        if (bookReturnScrollStep == bookReturnTotalScrollSteps) {
-          bookReturnTitleFinalHoldStarted = true;
-          bookReturnTitlePauseEndMs = nowMs + 500;
-        }
-      }
-    } else if (bookReturnScrollStep < bookReturnTotalScrollSteps) {
-      if (nowMs - bookReturnLastTitleScrollMs >= (unsigned long)bookReturnScrollSpeedMs) {
-        bookReturnLastTitleScrollMs = nowMs;
-        bookReturnScrollStep++;
-        char frame[17];
-        strncpy(frame, bookReturnTitle + bookReturnScrollStep, 16);
-        frame[16] = '\0';
-        lcdWriteRowPadded(0, frame);
-        if (bookReturnScrollStep == bookReturnTotalScrollSteps) {
-          bookReturnTitleFinalHoldStarted = true;
-          bookReturnTitlePauseEndMs = nowMs + 500;
-        }
-      }
-    } else if (bookReturnTitleFinalHoldStarted && nowMs >= bookReturnTitlePauseEndMs) {
-      titlePhaseDone = true;
-    }
-  }
-
-  if (titlePhaseDone) {
-    bookReturnPhase = BOOK_RETURN_WAIT_PLACEMENT;
-    bookReturnPhaseStartMs = nowMs;
-    bookReturnLastCountdownSecShown = 999UL;
-  }
-}
-
-void handleWaitPlacementPhase(unsigned long nowMs) {
-  if (checkBookReturnSwitches()) return;
-
-  unsigned long elapsedMs = nowMs - bookReturnPhaseStartMs;
-  if (elapsedMs >= BOOK_PLACEMENT_TIMEOUT_MS) {
-    completeBookReturnTimeout();
-    return;
-  }
-
-  unsigned long remSec = (BOOK_PLACEMENT_TIMEOUT_MS - elapsedMs + 999UL) / 1000UL;
-  if (remSec != bookReturnLastCountdownSecShown) {
-    bookReturnLastCountdownSecShown = remSec;
-    char row1Buf[24];
-    char row2Buf[24];
-    if (((remSec / 2UL) % 2UL) == 0UL) {
-      snprintf(row1Buf, sizeof(row1Buf), "Plz Put Book In ");
-      snprintf(row2Buf, sizeof(row2Buf), "Given Place %2lus ", remSec);
-    } else {
-      snprintf(row1Buf, sizeof(row1Buf), "%-16.16s", bookReturnShelfLine);
-      snprintf(row2Buf, sizeof(row2Buf), bookReturnHasSwitches ? "Put Book (%2lus)  " : "Guidance (%2lus)  ", remSec);
-    }
-    strncpy(lastLcdLine1, row1Buf, sizeof(lastLcdLine1) - 1);
-    lastLcdLine1[sizeof(lastLcdLine1) - 1] = '\0';
-    strncpy(lastLcdLine2, row2Buf, sizeof(lastLcdLine2) - 1);
-    lastLcdLine2[sizeof(lastLcdLine2) - 1] = '\0';
-    lcdWriteScreen16x2(row1Buf, row2Buf);
-
-    Serial.print(F("[TIMER]    Waiting for book return on Shelf "));
-    Serial.print(bookReturnShelf);
-    Serial.print(F(", Rack "));
-    Serial.print(bookReturnRack);
-    Serial.print(F(": "));
-    Serial.print(remSec);
-    Serial.println(F("s remaining"));
-  }
-}
-
-void handleBookReturnPhase() {
-  if (bookReturnPhase == BOOK_RETURN_IDLE) return;
-
-  unsigned long nowMs = millis();
-  lastUserActivityTime = nowMs;
-
-  switch (bookReturnPhase) {
-    case BOOK_RETURN_IDLE:
-      return;
-
-    case BOOK_RETURN_GUIDANCE_SCROLL:
-      handleGuidanceScrollPhase(nowMs);
-      break;
-
-    case BOOK_RETURN_WAIT_PLACEMENT:
-      handleWaitPlacementPhase(nowMs);
-      break;
-
-    case BOOK_RETURN_SUCCESS_HOLD:
-      if (nowMs - bookReturnPhaseStartMs >= 2500UL) {
-        clearLedStrip();
-        digitalWrite(GREEN_LED_PIN, LOW);
-        triggerPostRoundSync = true;
-        Serial.println(F("[AUTH-SYNC] Completed verified book return round. Scheduled background cloud sync."));
-        resetSystem(true);
-        bookReturnPhase = BOOK_RETURN_IDLE;
-      }
-      break;
-
-    case BOOK_RETURN_FAIL_HOLD:
-      if (nowMs - bookReturnPhaseStartMs >= 3000UL) {
-        clearLedStrip();
-        triggerPostRoundSync = true;
-        resetSystem(false);
-        bookReturnPhase = BOOK_RETURN_IDLE;
-      }
-      break;
-  }
-
-  // Update LED strip animation (runs in all active phases)
-  if (bookReturnPhase != BOOK_RETURN_IDLE) {
-    if (nowMs - bookReturnLastStripAnimMs >= 45UL) {
-      bookReturnLastStripAnimMs = nowMs;
-      uint32_t animColor = (bookReturnPhase == BOOK_RETURN_FAIL_HOLD)
-                               ? stripColor(255, 0, 0)
-                               : stripColor(0, 255, 0);
-      renderBookSlotWithGradient(bookReturnTargetZone, bookReturnTargetSlot,
-                                 animColor, nowMs - bookReturnAnimOriginMs);
-    }
-  }
-}
-
-#if !USE_NONBLOCKING_BOOK_RETURN
-// Legacy blocking book scan handler retained for comparison/rollback
-void handleBookScan_blocking(const char* uid) {
-  BookRecord foundBook;
-  BookAuthStatus bStatus = BOOK_AUTH_NOT_FOUND;
-  verifyBookFromROM(uid, foundBook, bStatus);
-
-  if (bStatus == BOOK_AUTH_ACTIVE) {
-    Serial.print(F("[SUCCESS]  Book identified in NVS: \""));
-    Serial.print(foundBook.title);
-    Serial.print(F("\" located on Shelf "));
-    Serial.print(foundBook.shelf);
-    Serial.print(F(", Rack "));
-    Serial.println(foundBook.rack);
-
-    indicateSuccess(1, 150);
-
-    sessionStartTime = 0;
-    lastSessionSecondLogged = 0;
-
-    int targetZoneIndex = findShelfZoneIndex(foundBook.shelf, foundBook.rack);
-
-    size_t swCount = activeLimitSwitchCount;
-    if (swCount > MAX_LIMIT_SWITCHES) swCount = MAX_LIMIT_SWITCHES;
-    int targetSwIndices[MAX_LIMIT_SWITCHES];
-    size_t targetSwCount = 0;
-    bool exactBookMatch = false;
-    resolveReturnSwitches(uid, foundBook.shelf, foundBook.rack,
-                          targetSwIndices, MAX_LIMIT_SWITCHES, targetSwCount, exactBookMatch);
-    bool hasTargetSwitches = (targetSwCount > 0);
-
-    uint8_t targetSlot = 0;
-    if (exactBookMatch && targetSwCount > 0) {
-      portENTER_CRITICAL(&limitSwMux);
-      if (targetSwIndices[0] >= 0 && (size_t)targetSwIndices[0] < activeLimitSwitchCount) {
-        targetSlot = limitSwitches[targetSwIndices[0]].slot;
-      }
-      portEXIT_CRITICAL(&limitSwMux);
-    } else if (foundBook.slot >= 1 && foundBook.slot <= 3) {
-      targetSlot = foundBook.slot;
-    }
-
-    renderBookSlotWithGradient(targetZoneIndex, targetSlot, stripColor(0, 255, 0), 0);
-    digitalWrite(GREEN_LED_PIN, HIGH);
-
-    bool initialAllPresent[MAX_LIMIT_SWITCHES] = {false};
-    bool wrongSwitchWarned[MAX_LIMIT_SWITCHES] = {false};
-    bool sawEmptyForTarget[MAX_LIMIT_SWITCHES] = {false};
-    bool isTargetSwitch[MAX_LIMIT_SWITCHES]    = {false};
-
-    for (size_t i = 0; i < swCount; i++) {
-      if (!limitSwitches[i].active) continue;
-      bool rawActive = (digitalRead(limitSwitches[i].pin) == LIMIT_SW_ACTIVE_STATE);
-      initialAllPresent[i] = rawActive;
-      portENTER_CRITICAL(&limitSwMux);
-      limitSwitches[i].rawState = rawActive;
-      limitSwitches[i].present = rawActive;
-      limitSwitches[i].lastChangeMs = millis();
-      portEXIT_CRITICAL(&limitSwMux);
-    }
-
-    for (size_t k = 0; k < targetSwCount; k++) {
-      int swIdx = targetSwIndices[k];
-      isTargetSwitch[swIdx] = true;
-      sawEmptyForTarget[k] = !initialAllPresent[swIdx];
-    }
-
-    unsigned long waitStart = millis();
-    unsigned long lastTitleScrollStepMs = waitStart;
-    unsigned long lastStripAnimMs = waitStart;
-    size_t titleLen = strlen(foundBook.title);
-    int totalScrollSteps = (titleLen > 16) ? ((int)titleLen - 16) : 0;
-    int scrollSpeedMs = (titleLen > 45) ? 140 : ((titleLen > 25) ? 170 : 210);
-    int scrollStep = 0;
-    bool titlePhaseDone = false;
-    unsigned long titlePauseEndMs = waitStart + ((totalScrollSteps > 0) ? 600UL : 1600UL);
-    bool titleFinalHoldStarted = false;
-    unsigned long lastCountdownSecShown = 999UL;
-
-    char shelfLine[24];
-    snprintf(shelfLine, sizeof(shelfLine), "Shelf:%u  Rack:%u", (unsigned int)foundBook.shelf, (unsigned int)foundBook.rack);
-
-    wakeLcdBacklight();
-    strncpy(lastLcdLine1, foundBook.title, sizeof(lastLcdLine1) - 1);
-    lastLcdLine1[sizeof(lastLcdLine1) - 1] = '\0';
-    strncpy(lastLcdLine2, shelfLine, sizeof(lastLcdLine2) - 1);
-    lastLcdLine2[sizeof(lastLcdLine2) - 1] = '\0';
-    lcdWriteScreen16x2(foundBook.title, shelfLine);
-
-    bool bookPlaced = false;
-    int placedSwitchIdx = -1;
-
-    while ((millis() - waitStart) < BOOK_PLACEMENT_TIMEOUT_MS) {
-      unsigned long nowMs = millis();
-      lastUserActivityTime = nowMs;
-      updateLimitSwitches();
-      handleDashboardServer();
-      handleWiFiProvisioning();
-      checkSerialCommands();
-
-      if (hasTargetSwitches) {
-        size_t liveSwCount = 0;
-        portENTER_CRITICAL(&limitSwMux);
-        liveSwCount = activeLimitSwitchCount;
-        portEXIT_CRITICAL(&limitSwMux);
-        for (size_t k = 0; k < targetSwCount; k++) {
-          int swIdx = targetSwIndices[k];
-          if (swIdx < 0 || (size_t)swIdx >= liveSwCount || (size_t)swIdx >= MAX_LIMIT_SWITCHES) continue;
-          bool isNowPresent = false;
-          portENTER_CRITICAL(&limitSwMux);
-          isNowPresent = limitSwitches[swIdx].present;
-          portEXIT_CRITICAL(&limitSwMux);
-          if (!isNowPresent) sawEmptyForTarget[k] = true;
-          if (isNowPresent && sawEmptyForTarget[k]) {
-            bookPlaced = true;
-            placedSwitchIdx = swIdx;
-            break;
-          }
-        }
-        if (bookPlaced) break;
-      }
-
-      if (!titlePhaseDone) {
-        if (totalScrollSteps == 0) {
-          if (nowMs >= titlePauseEndMs) titlePhaseDone = true;
-        } else if (scrollStep == 0) {
-          if (nowMs >= titlePauseEndMs) {
-            scrollStep = 1;
-            lastTitleScrollStepMs = nowMs;
-            char frame[17];
-            strncpy(frame, foundBook.title + scrollStep, 16);
-            frame[16] = '\0';
-            lcdWriteRowPadded(0, frame);
-            if (scrollStep == totalScrollSteps) { titleFinalHoldStarted = true; titlePauseEndMs = nowMs + 500; }
-          }
-        } else if (scrollStep < totalScrollSteps) {
-          if (nowMs - lastTitleScrollStepMs >= (unsigned long)scrollSpeedMs) {
-            lastTitleScrollStepMs = nowMs;
-            scrollStep++;
-            char frame[17];
-            strncpy(frame, foundBook.title + scrollStep, 16);
-            frame[16] = '\0';
-            lcdWriteRowPadded(0, frame);
-            if (scrollStep == totalScrollSteps) { titleFinalHoldStarted = true; titlePauseEndMs = nowMs + 500; }
-          }
-        } else if (titleFinalHoldStarted && nowMs >= titlePauseEndMs) {
-          titlePhaseDone = true;
-        }
-      } else {
-        unsigned long elapsedMs = nowMs - waitStart;
-        unsigned long remSec = (elapsedMs < BOOK_PLACEMENT_TIMEOUT_MS) ? ((BOOK_PLACEMENT_TIMEOUT_MS - elapsedMs + 999UL) / 1000UL) : 0UL;
-        if (remSec != lastCountdownSecShown) {
-          lastCountdownSecShown = remSec;
-          char row1Buf[24], row2Buf[24];
-          if (((remSec / 2UL) % 2UL) == 0UL) {
-            snprintf(row1Buf, sizeof(row1Buf), "Plz Put Book In ");
-            snprintf(row2Buf, sizeof(row2Buf), "Given Place %2lus ", remSec);
-          } else {
-            snprintf(row1Buf, sizeof(row1Buf), "%-16.16s", shelfLine);
-            snprintf(row2Buf, sizeof(row2Buf), hasTargetSwitches ? "Put Book (%2lus)  " : "Guidance (%2lus)  ", remSec);
-          }
-          lcdWriteScreen16x2(row1Buf, row2Buf);
-        }
-      }
-
-      if (nowMs - lastStripAnimMs >= 45UL) {
-        lastStripAnimMs = nowMs;
-        renderBookSlotWithGradient(targetZoneIndex, targetSlot, stripColor(0, 255, 0), nowMs - waitStart);
-      }
-      delay(20);
-    }
-
-    if (!hasTargetSwitches) {
-      clearLedStrip();
-      digitalWrite(GREEN_LED_PIN, LOW);
-      triggerPostRoundSync = true;
-      resetSystem(true);
-      return;
-    }
-    if (bookPlaced && placedSwitchIdx >= 0) {
-      renderBookSlotWithGradient(targetZoneIndex, targetSlot, stripColor(0, 255, 0), 0);
-      showMessage("Book Returned!  ", "  Successful!   ");
-      indicateSuccess(2, 120);
-      unsigned long holdEnd = millis() + 2500;
-      while (millis() < holdEnd) { handleDashboardServer(); handleWiFiProvisioning(); delay(25); }
-      clearLedStrip();
-      digitalWrite(GREEN_LED_PIN, LOW);
-      triggerPostRoundSync = true;
-      resetSystem(true);
-      return;
-    } else {
-      digitalWrite(GREEN_LED_PIN, LOW);
-      renderBookSlotWithGradient(targetZoneIndex, targetSlot, stripColor(255, 0, 0), 0);
-      showMessage("Warning: Book   ", "Not Returned!   ");
-      unsigned long warnEnd = millis() + 3000;
-      while (millis() < warnEnd) { updateLimitSwitches(); handleDashboardServer(); handleWiFiProvisioning(); delay(25); }
-      clearLedStrip();
-      triggerPostRoundSync = true;
-      resetSystem(false);
-      return;
-    }
-  }
-}
-#endif
-
 // Handles Book Scanning, Shelf Guidance & Switch-Verified Physical Return (State 2: WAITING_FOR_BOOK)
 void handleBookScan(const char* uid) {
-#if !USE_NONBLOCKING_BOOK_RETURN
-  handleBookScan_blocking(uid);
-  return;
-#endif
   BookRecord foundBook;
   BookAuthStatus bStatus = BOOK_AUTH_NOT_FOUND;
   verifyBookFromROM(uid, foundBook, bStatus);
@@ -5674,15 +5038,8 @@ void handleBookScan(const char* uid) {
     bool isTargetSwitch[MAX_LIMIT_SWITCHES]    = {false};
 
     for (size_t i = 0; i < swCount; i++) {
-      bool swActive = false;
-      uint8_t swPin = 255;
-      portENTER_CRITICAL(&limitSwMux);
-      swActive = limitSwitches[i].active;
-      swPin = limitSwitches[i].pin;
-      portEXIT_CRITICAL(&limitSwMux);
-      if (!swActive || swPin > 39) continue;
-
-      bool rawActive = (digitalRead(swPin) == LIMIT_SW_ACTIVE_STATE);
+      if (!limitSwitches[i].active) continue;
+      bool rawActive = (digitalRead(limitSwitches[i].pin) == LIMIT_SW_ACTIVE_STATE);
       initialAllPresent[i] = rawActive;
       portENTER_CRITICAL(&limitSwMux);
       limitSwitches[i].rawState = rawActive;
@@ -5703,25 +5060,20 @@ void handleBookScan(const char* uid) {
     } else {
       for (size_t k = 0; k < targetSwCount; k++) {
         int swIdx = targetSwIndices[k];
-        if (swIdx < 0 || (size_t)swIdx >= MAX_LIMIT_SWITCHES) continue;
         isTargetSwitch[swIdx] = true;
         sawEmptyForTarget[k] = !initialAllPresent[swIdx];
-        LimitSwitchSlot swCopy;
-        portENTER_CRITICAL(&limitSwMux);
-        swCopy = limitSwitches[swIdx];
-        portEXIT_CRITICAL(&limitSwMux);
         Serial.print(F("[RETURN]   Waiting 18s on "));
         Serial.print(exactBookMatch ? F("mapped ") : F("rack "));
         Serial.print(F("SW#"));
-        Serial.print(swCopy.id);
+        Serial.print(limitSwitches[swIdx].id);
         Serial.print(F(" (GPIO"));
-        Serial.print(swCopy.pin);
+        Serial.print(limitSwitches[swIdx].pin);
         Serial.print(F(" | S"));
-        Serial.print(swCopy.shelf);
+        Serial.print(limitSwitches[swIdx].shelf);
         Serial.print(F(" R"));
-        Serial.print(swCopy.rack);
+        Serial.print(limitSwitches[swIdx].rack);
         Serial.print(F(" Slot"));
-        Serial.print(swCopy.slot);
+        Serial.print(limitSwitches[swIdx].slot);
         Serial.print(F(") | Pre-scan: "));
         Serial.println(initialAllPresent[swIdx]
                            ? F("PRESENT (already active; waiting release & fresh placement)")
@@ -5729,52 +5081,345 @@ void handleBookScan(const char* uid) {
       }
     }
 
+    // Wait up to BOOK_PLACEMENT_TIMEOUT_MS (18s) while guiding on LCD + non-blocking title scroll + clear placement prompt
+    unsigned long waitStart = millis();
+    unsigned long lastTitleScrollStepMs = waitStart;
+    unsigned long lastStripAnimMs = waitStart;
+    size_t titleLen = strlen(foundBook.title);
+    int totalScrollSteps = (titleLen > 16) ? ((int)titleLen - 16) : 0;
+    int scrollSpeedMs = (titleLen > 45) ? 140 : ((titleLen > 25) ? 170 : 210);
+    int scrollStep = 0;
+    bool titlePhaseDone = false;
+    unsigned long titlePauseEndMs = waitStart + ((totalScrollSteps > 0) ? 600UL : 1600UL);
+    bool titleFinalHoldStarted = false;
+    unsigned long lastCountdownSecShown = 999UL;
+
     char shelfLine[24];
     snprintf(shelfLine, sizeof(shelfLine), "Shelf:%u  Rack:%u", (unsigned int)foundBook.shelf, (unsigned int)foundBook.rack);
 
-    // Initialize non-blocking book return state machine
-    unsigned long nowMs = millis();
-    bookReturnPhase = BOOK_RETURN_GUIDANCE_SCROLL;
-    bookReturnPhaseStartMs = nowMs;
-    bookReturnAnimOriginMs = nowMs;
-
-    strncpy(bookReturnTitle, foundBook.title, sizeof(bookReturnTitle) - 1);
-    bookReturnTitle[sizeof(bookReturnTitle) - 1] = '\0';
-    strncpy(bookReturnUID, uid, sizeof(bookReturnUID) - 1);
-    bookReturnUID[sizeof(bookReturnUID) - 1] = '\0';
-    bookReturnShelf = foundBook.shelf;
-    bookReturnRack = foundBook.rack;
-    strncpy(bookReturnShelfLine, shelfLine, sizeof(bookReturnShelfLine) - 1);
-    bookReturnShelfLine[sizeof(bookReturnShelfLine) - 1] = '\0';
-    bookReturnTargetZone = targetZoneIndex;
-    bookReturnTargetSlot = targetSlot;
-    bookReturnTargetSwCount = targetSwCount;
-    bookReturnExactMatch = exactBookMatch;
-    bookReturnHasSwitches = hasTargetSwitches;
-    memcpy(bookReturnTargetSwIndices, targetSwIndices, sizeof(targetSwIndices));
-    memcpy(bookReturnInitialAllPresent, initialAllPresent, sizeof(initialAllPresent));
-    memset(bookReturnWrongSwitchWarned, 0, sizeof(bookReturnWrongSwitchWarned));
-    memcpy(bookReturnSawEmptyForTarget, sawEmptyForTarget, sizeof(sawEmptyForTarget));
-    memcpy(bookReturnIsTargetSwitch, isTargetSwitch, sizeof(isTargetSwitch));
-
-    size_t titleLen = strlen(foundBook.title);
-    bookReturnTotalScrollSteps = (titleLen > 16) ? ((int)titleLen - 16) : 0;
-    bookReturnScrollSpeedMs = (titleLen > 45) ? 140 : ((titleLen > 25) ? 170 : 210);
-    bookReturnScrollStep = 0;
-    bookReturnTitlePauseEndMs = nowMs + ((bookReturnTotalScrollSteps > 0) ? 600UL : 1600UL);
-    bookReturnTitleFinalHoldStarted = false;
-    bookReturnLastTitleScrollMs = nowMs;
-    bookReturnLastStripAnimMs = nowMs;
-    bookReturnLastCountdownSecShown = 999UL;
-
-    // Show initial LCD guidance and return immediately so loop() drives the phases
     wakeLcdBacklight();
     strncpy(lastLcdLine1, foundBook.title, sizeof(lastLcdLine1) - 1);
     lastLcdLine1[sizeof(lastLcdLine1) - 1] = '\0';
     strncpy(lastLcdLine2, shelfLine, sizeof(lastLcdLine2) - 1);
     lastLcdLine2[sizeof(lastLcdLine2) - 1] = '\0';
     lcdWriteScreen16x2(foundBook.title, shelfLine);
-    return;
+
+    bool bookPlaced = false;
+    int placedSwitchIdx = -1;
+
+    while ((millis() - waitStart) < BOOK_PLACEMENT_TIMEOUT_MS) {
+      unsigned long nowMs = millis();
+      lastUserActivityTime = nowMs;
+
+      // Poll debounced limit switches & background LAN/Wi-Fi/CLI tasks every ~20ms
+      updateLimitSwitches();
+      handleDashboardServer();
+      handleWiFiProvisioning();
+      checkSerialCommands();
+
+      // Check immediately if any target switch became active (book placed!)
+      if (hasTargetSwitches) {
+        size_t liveSwCount = 0;
+        portENTER_CRITICAL(&limitSwMux);
+        liveSwCount = activeLimitSwitchCount;
+        portEXIT_CRITICAL(&limitSwMux);
+        for (size_t k = 0; k < targetSwCount; k++) {
+          int swIdx = targetSwIndices[k];
+          if (swIdx < 0 || (size_t)swIdx >= liveSwCount || (size_t)swIdx >= MAX_LIMIT_SWITCHES) continue;
+          bool isNowPresent = false;
+          portENTER_CRITICAL(&limitSwMux);
+          isNowPresent = limitSwitches[swIdx].present;
+          portEXIT_CRITICAL(&limitSwMux);
+
+          if (!isNowPresent) {
+            sawEmptyForTarget[k] = true;
+          }
+          if (isNowPresent && sawEmptyForTarget[k]) {
+            bookPlaced = true;
+            placedSwitchIdx = swIdx;
+            break;
+          }
+        }
+        if (bookPlaced) {
+          break;
+        }
+      }
+
+      // Warn in Serial/Dashboard if patron places the book on a switch belonging to another shelf/rack
+      for (size_t i = 0; i < swCount; i++) {
+        if (!limitSwitches[i].active || isTargetSwitch[i] || wrongSwitchWarned[i]) continue;
+        bool nowOther = false;
+        portENTER_CRITICAL(&limitSwMux);
+        nowOther = limitSwitches[i].present;
+        portEXIT_CRITICAL(&limitSwMux);
+        if (!initialAllPresent[i] && nowOther) {
+          wrongSwitchWarned[i] = true;
+          Serial.print(F("[WARN]     Book placed on WRONG switch SW#"));
+          Serial.print(limitSwitches[i].id);
+          Serial.print(F(" (S"));
+          Serial.print(limitSwitches[i].shelf);
+          Serial.print(F(" R"));
+          Serial.print(limitSwitches[i].rack);
+          Serial.print(F(") instead of S"));
+          Serial.print(foundBook.shelf);
+          Serial.print(F(" R"));
+          Serial.println(foundBook.rack);
+          char wMsg[96];
+          snprintf(wMsg, sizeof(wMsg), "Wrong slot pressed: SW#%u (S%uR%u), expected S%uR%u",
+                   (unsigned int)limitSwitches[i].id, (unsigned int)limitSwitches[i].shelf,
+                   (unsigned int)limitSwitches[i].rack, (unsigned int)foundBook.shelf, (unsigned int)foundBook.rack);
+          addDashboardLog("SENSOR", "WRONG-SLOT", wMsg);
+        }
+      }
+
+      // Non-blocking LCD title scroll -> then alternate "Plz Put Book In / Given Place XXs" & "Shelf:X Rack:Y / Put Book (XXs)"
+      if (!titlePhaseDone) {
+        if (totalScrollSteps == 0) {
+          if (nowMs >= titlePauseEndMs) {
+            titlePhaseDone = true;
+          }
+        } else {
+          if (scrollStep == 0) {
+            if (nowMs >= titlePauseEndMs) {
+              scrollStep = 1;
+              lastTitleScrollStepMs = nowMs;
+              char frame[17];
+              strncpy(frame, foundBook.title + scrollStep, 16);
+              frame[16] = '\0';
+              lcdWriteRowPadded(0, frame);
+              if (scrollStep == totalScrollSteps) {
+                titleFinalHoldStarted = true;
+                titlePauseEndMs = nowMs + 500;
+              }
+            }
+          } else if (scrollStep < totalScrollSteps) {
+            if (nowMs - lastTitleScrollStepMs >= (unsigned long)scrollSpeedMs) {
+              lastTitleScrollStepMs = nowMs;
+              scrollStep++;
+              char frame[17];
+              strncpy(frame, foundBook.title + scrollStep, 16);
+              frame[16] = '\0';
+              lcdWriteRowPadded(0, frame);
+              if (scrollStep == totalScrollSteps) {
+                titleFinalHoldStarted = true;
+                titlePauseEndMs = nowMs + 500;
+              }
+            }
+          } else if (titleFinalHoldStarted && nowMs >= titlePauseEndMs) {
+            titlePhaseDone = true;
+          }
+        }
+      } else {
+        unsigned long elapsedMs = nowMs - waitStart;
+        unsigned long remSec = (elapsedMs < BOOK_PLACEMENT_TIMEOUT_MS)
+                                   ? ((BOOK_PLACEMENT_TIMEOUT_MS - elapsedMs + 999UL) / 1000UL)
+                                   : 0UL;
+        if (remSec != lastCountdownSecShown) {
+          lastCountdownSecShown = remSec;
+          char row1Buf[24];
+          char row2Buf[24];
+          if (((remSec / 2UL) % 2UL) == 0UL) {
+            snprintf(row1Buf, sizeof(row1Buf), "Plz Put Book In ");
+            snprintf(row2Buf, sizeof(row2Buf), "Given Place %2lus ", remSec);
+          } else {
+            snprintf(row1Buf, sizeof(row1Buf), "%-16.16s", shelfLine);
+            snprintf(row2Buf, sizeof(row2Buf), hasTargetSwitches ? "Put Book (%2lus)  " : "Guidance (%2lus)  ", remSec);
+          }
+          strncpy(lastLcdLine1, row1Buf, sizeof(lastLcdLine1) - 1);
+          lastLcdLine1[sizeof(lastLcdLine1) - 1] = '\0';
+          strncpy(lastLcdLine2, row2Buf, sizeof(lastLcdLine2) - 1);
+          lastLcdLine2[sizeof(lastLcdLine2) - 1] = '\0';
+          lcdWriteScreen16x2(row1Buf, row2Buf);
+
+          Serial.print(F("[TIMER]    Waiting for book return on Shelf "));
+          Serial.print(foundBook.shelf);
+          Serial.print(F(", Rack "));
+          Serial.print(foundBook.rack);
+          Serial.print(F(": "));
+          Serial.print(remSec);
+          Serial.println(F("s remaining"));
+        }
+      }
+
+      // Non-blocking breathing faint-white gradient update (~22 FPS, <2ms frame)
+      if (nowMs - lastStripAnimMs >= 45UL) {
+        lastStripAnimMs = nowMs;
+        renderBookSlotWithGradient(targetZoneIndex, targetSlot, stripColor(0, 255, 0), nowMs - waitStart);
+      }
+
+      delay(20);
+    }
+
+    if (!hasTargetSwitches) {
+      // No wired switch on this shelf/rack -> complete guidance cleanly to 'successful' after 18s
+      char note[192];
+      snprintf(note, sizeof(note), "Student & book scan successful; guided \"%.64s\" to Shelf %u, Rack %u (no switch configured)",
+               foundBook.title, (unsigned int)foundBook.shelf, (unsigned int)foundBook.rack);
+      queueFirestoreLog("BOOK_PROCESSED",
+                        activeStudentName,
+                        activeStudentUID,
+                        activeLoginTime,
+                        foundBook.title,
+                        uid,
+                        foundBook.shelf,
+                        foundBook.rack,
+                        note,
+                        FIRESTORE_COL_SUCCESSFUL,
+                        "Book Scan & Guidance Successful",
+                        "SUCCESS",
+                        "SUCCESS",
+                        "GUIDANCE_ONLY_NO_SWITCH",
+                        "No switch configured for rack");
+      clearLedStrip();
+      digitalWrite(GREEN_LED_PIN, LOW);
+      triggerPostRoundSync = true;
+      Serial.println(F("[AUTH-SYNC] Completed guidance round (unwired rack). Scheduled background sync."));
+      resetSystem(true);
+      return;
+    }
+
+    if (bookPlaced && placedSwitchIdx >= 0) {
+      // SUCCESSFUL RETURN: Limit switch went active -> Book kept cleanly!
+      Serial.print(F("[RETURN]   BOOK RETURNED SUCCESSFULLY! Verified on SW#"));
+      Serial.print(limitSwitches[placedSwitchIdx].id);
+      Serial.print(F(" (GPIO"));
+      Serial.print(limitSwitches[placedSwitchIdx].pin);
+      Serial.print(F(" | S"));
+      Serial.print(limitSwitches[placedSwitchIdx].shelf);
+      Serial.print(F(" R"));
+      Serial.print(limitSwitches[placedSwitchIdx].rack);
+      Serial.print(F(" Slot"));
+      Serial.print(limitSwitches[placedSwitchIdx].slot);
+      Serial.println(F(")"));
+
+      char okNote[192];
+      snprintf(okNote, sizeof(okNote), "Student scan + Book scan + Return successful: \"%.56s\" placed at Shelf %u, Rack %u (SW#%u Slot %u PRESENT)",
+               foundBook.title, (unsigned int)foundBook.shelf, (unsigned int)foundBook.rack,
+               (unsigned int)limitSwitches[placedSwitchIdx].id,
+               (unsigned int)limitSwitches[placedSwitchIdx].slot);
+      char okSwInfo[64];
+      snprintf(okSwInfo, sizeof(okSwInfo), "SW#%u (GPIO%u S%uR%u#%u) -> PRESENT",
+               (unsigned int)limitSwitches[placedSwitchIdx].id,
+               (unsigned int)limitSwitches[placedSwitchIdx].pin,
+               (unsigned int)limitSwitches[placedSwitchIdx].shelf,
+               (unsigned int)limitSwitches[placedSwitchIdx].rack,
+               (unsigned int)limitSwitches[placedSwitchIdx].slot);
+
+      // Dispatch immediately to Firestore 'library_logs/records/successful'
+      queueFirestoreLog("BOOK_RETURNED",
+                        activeStudentName,
+                        activeStudentUID,
+                        activeLoginTime,
+                        foundBook.title,
+                        uid,
+                        foundBook.shelf,
+                        foundBook.rack,
+                        okNote,
+                        FIRESTORE_COL_SUCCESSFUL,
+                        "Book Scan & Return Successful",
+                        "SUCCESS",
+                        "SUCCESS",
+                        "RETURNED_SWITCH_ACTIVE",
+                        okSwInfo);
+
+      renderBookSlotWithGradient(targetZoneIndex, targetSlot, stripColor(0, 255, 0), 0);
+      showMessage("Book Returned!  ", "  Successful!   ");
+      delay(25);
+      indicateSuccess(2, 120);
+      delay(15);
+      lcdWriteScreen16x2("Book Returned!  ", "  Successful!   ");
+      lcd.backlight();
+      digitalWrite(GREEN_LED_PIN, HIGH);
+
+      unsigned long holdEnd = millis() + 2500;
+      while (millis() < holdEnd) {
+        handleDashboardServer();
+        handleWiFiProvisioning();
+        delay(25);
+      }
+
+      clearLedStrip();
+      digitalWrite(GREEN_LED_PIN, LOW);
+      triggerPostRoundSync = true;
+      Serial.println(F("[AUTH-SYNC] Completed verified book return round. Scheduled background cloud sync."));
+      resetSystem(true);
+      return;
+    } else {
+      // UNSUCCESSFUL RETURN: Wait timer expired and book was NOT kept on the switch!
+      Serial.print(F("[WARN]     RETURN FAILED! Student \""));
+      Serial.print(activeStudentName);
+      Serial.print(F("\" scanned \""));
+      Serial.print(foundBook.title);
+      Serial.print(F("\" but did NOT place it on Shelf "));
+      Serial.print(foundBook.shelf);
+      Serial.print(F(", Rack "));
+      Serial.print(foundBook.rack);
+      Serial.print(F(" within "));
+      Serial.print(BOOK_PLACEMENT_TIMEOUT_MS / 1000);
+      Serial.println(F("s!"));
+
+      char failNote[192];
+      snprintf(failNote, sizeof(failNote),
+               "Student scan + Book scan succeeded, but \"%.48s\" NOT kept on Shelf %u, Rack %u within %us (SW#%u stayed EMPTY)",
+               foundBook.title, (unsigned int)foundBook.shelf, (unsigned int)foundBook.rack,
+               (unsigned int)(BOOK_PLACEMENT_TIMEOUT_MS / 1000),
+               (unsigned int)limitSwitches[targetSwIndices[0]].id);
+      char failSwInfo[64];
+      snprintf(failSwInfo, sizeof(failSwInfo), "SW#%u (GPIO%u S%uR%u#%u) -> EMPTY (18s Timeout)",
+               (unsigned int)limitSwitches[targetSwIndices[0]].id,
+               (unsigned int)limitSwitches[targetSwIndices[0]].pin,
+               (unsigned int)limitSwitches[targetSwIndices[0]].shelf,
+               (unsigned int)limitSwitches[targetSwIndices[0]].rack,
+               (unsigned int)limitSwitches[targetSwIndices[0]].slot);
+
+      // Dispatch immediately to Firestore 'library_logs/records/unsuccessful'
+      queueFirestoreLog("BOOK_NOT_RETURNED",
+                        activeStudentName,
+                        activeStudentUID,
+                        activeLoginTime,
+                        foundBook.title,
+                        uid,
+                        foundBook.shelf,
+                        foundBook.rack,
+                        failNote,
+                        FIRESTORE_COL_UNSUCCESSFUL,
+                        "Book Scanned But Not Returned",
+                        "SUCCESS",
+                        "SUCCESS",
+                        "NOT_RETURNED_TIMEOUT",
+                        failSwInfo);
+      addDashboardLog("ERROR", "NOT_RETURNED", failNote);
+
+      digitalWrite(GREEN_LED_PIN, LOW);
+      renderBookSlotWithGradient(targetZoneIndex, targetSlot, stripColor(255, 0, 0), 0);
+
+      showMessage("Warning: Book   ", "Not Returned!   ");
+      delay(25);
+      for (int i = 0; i < 3; i++) {
+        digitalWrite(RED_LED_PIN, HIGH);
+        digitalWrite(BUZZER_PIN, HIGH);
+        delay(200);
+        digitalWrite(RED_LED_PIN, LOW);
+        digitalWrite(BUZZER_PIN, LOW);
+        if (i < 2) delay(150);
+      }
+      delay(15);
+      lcdWriteScreen16x2("Warning: Book   ", "Not Returned!   ");
+      lcd.backlight();
+
+      unsigned long warnEnd = millis() + 3000;
+      while (millis() < warnEnd) {
+        updateLimitSwitches();
+        handleDashboardServer();
+        handleWiFiProvisioning();
+        delay(25);
+      }
+
+      clearLedStrip();
+      triggerPostRoundSync = true;
+      resetSystem(false);
+      return;
+    }
   }
 
   if (bStatus == BOOK_AUTH_SUSPENDED) {
@@ -5793,18 +5438,13 @@ void handleBookScan(const char* uid) {
 
     showError("Book Unavailable", " Contact Admin  ", "Suspended book tag scanned at Step 2");
 
-    if (bookReturnPhase != BOOK_RETURN_IDLE) {
-      bookReturnLastCountdownSecShown = 999UL;
-      lcdWriteScreen16x2(bookReturnTitle, bookReturnShelfLine);
-    } else {
-      // Renew session timer (+18s) and restore 2-line book prompt
-      sessionStartTime = millis();
-      lastSessionSecondLogged = 0;
-      Serial.println(F("[INFO]     Session timer renewed (+18s). Ready for book tag retry..."));
-      char retryLine1[32];
-      snprintf(retryLine1, sizeof(retryLine1), "Hi %.13s", activeStudentName);
-      showMessage(retryLine1, "Tap Book Tag... ");
-    }
+    // Renew session timer (+18s) and restore 2-line book prompt
+    sessionStartTime = millis();
+    lastSessionSecondLogged = 0;
+    Serial.println(F("[INFO]     Session timer renewed (+18s). Ready for book tag retry..."));
+    char retryLine1[32];
+    snprintf(retryLine1, sizeof(retryLine1), "Hi %.13s", activeStudentName);
+    showMessage(retryLine1, "Tap Book Tag... ");
     return;
   }
 
@@ -5823,18 +5463,13 @@ void handleBookScan(const char* uid) {
 
     showError("Please Tap Book ", "Tag (Not Stu ID)", "Student ID card tapped during book scan step");
 
-    if (bookReturnPhase != BOOK_RETURN_IDLE) {
-      bookReturnLastCountdownSecShown = 999UL;
-      lcdWriteScreen16x2(bookReturnTitle, bookReturnShelfLine);
-    } else {
-      // Renew session timer (+18s) and restore 2-line book prompt
-      sessionStartTime = millis();
-      lastSessionSecondLogged = 0;
-      Serial.println(F("[INFO]     Session timer renewed (+18s). Ready for book tag retry..."));
-      char retryLine1[32];
-      snprintf(retryLine1, sizeof(retryLine1), "Hi %.13s", activeStudentName);
-      showMessage(retryLine1, "Tap Book Tag... ");
-    }
+    // Renew session timer (+18s) and restore 2-line book prompt
+    sessionStartTime = millis();
+    lastSessionSecondLogged = 0;
+    Serial.println(F("[INFO]     Session timer renewed (+18s). Ready for book tag retry..."));
+    char retryLine1[32];
+    snprintf(retryLine1, sizeof(retryLine1), "Hi %.13s", activeStudentName);
+    showMessage(retryLine1, "Tap Book Tag... ");
     return;
   }
 
@@ -5853,18 +5488,13 @@ void handleBookScan(const char* uid) {
   // Emergency Alarm: 10 rapid pulses of Red LED + Buzzer across 2 seconds
   showEmergencyAlarm("Unrecognized ID ", "Unknown Book Tag", reason);
 
-  if (bookReturnPhase != BOOK_RETURN_IDLE) {
-    bookReturnLastCountdownSecShown = 999UL;
-    lcdWriteScreen16x2(bookReturnTitle, bookReturnShelfLine);
-  } else {
-    // Renew session timer (+18s) and restore 2-line book prompt
-    sessionStartTime = millis();
-    lastSessionSecondLogged = 0;
-    Serial.println(F("[INFO]     Session timer renewed (+18s). Ready for book tag retry..."));
-    char retryLine1[32];
-    snprintf(retryLine1, sizeof(retryLine1), "Hi %.13s", activeStudentName);
-    showMessage(retryLine1, "Tap Book Tag... ");
-  }
+  // Renew session timer (+18s) and restore 2-line book prompt
+  sessionStartTime = millis();
+  lastSessionSecondLogged = 0;
+  Serial.println(F("[INFO]     Session timer renewed (+18s). Ready for book tag retry..."));
+  char retryLine1[32];
+  snprintf(retryLine1, sizeof(retryLine1), "Hi %.13s", activeStudentName);
+  showMessage(retryLine1, "Tap Book Tag... ");
 }
 
 // =========================================================================================
@@ -6474,13 +6104,6 @@ void loop() {
   // Poll 4 debounced book-presence limit switch slots (8 series switches, active-LOW, non-blocking)
   updateLimitSwitches();
 
-#if USE_NONBLOCKING_BOOK_RETURN
-  // Drive book return state machine (non-blocking)
-  if (currentState == WAITING_FOR_BOOK) {
-    handleBookReturnPhase();
-  }
-#endif
-
   // Periodic 30-second system clock & calendar broadcast to Serial Monitor
   static unsigned long last30sTimePrint = 0;
   if (millis() - last30sTimePrint >= 30000) {
@@ -6516,8 +6139,8 @@ void loop() {
     }
   }
 
-  // Non-blocking inactivity detection in WAITING_FOR_BOOK (18-second timeout before a book is scanned)
-  if (currentState == WAITING_FOR_BOOK && bookReturnPhase == BOOK_RETURN_IDLE) {
+  // Non-blocking inactivity detection in WAITING_FOR_BOOK (18-second timeout)
+  if (currentState == WAITING_FOR_BOOK) {
     unsigned long elapsedMs = millis() - sessionStartTime;
     unsigned long elapsedSec = elapsedMs / 1000;
 
@@ -6553,15 +6176,9 @@ void loop() {
     }
   }
 
-  // Do not start a new RFID read during the brief post-return success/failure hold banner
-  if (bookReturnPhase == BOOK_RETURN_SUCCESS_HOLD || bookReturnPhase == BOOK_RETURN_FAIL_HOLD) {
-    delay(captivePortalRunning ? 5 : 20);
-    return;
-  }
-
   // Check if a new RFID card is present on the reader
   if (!mfrc522.PICC_IsNewCardPresent()) {
-    delay(captivePortalRunning ? 5 : ((bookReturnPhase != BOOK_RETURN_IDLE) ? 20 : 50));
+    delay(captivePortalRunning ? 5 : 50);
     return;
   }
 
