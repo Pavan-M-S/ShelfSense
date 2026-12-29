@@ -144,6 +144,7 @@
 #include <WiFiManager.h>
 #include <WebServer.h>
 #include <ESPmDNS.h>
+#include <ArduinoOTA.h>
 #include <time.h>
 #include <SPI.h>
 #include <MFRC522.h>
@@ -6553,6 +6554,28 @@ void setup() {
   // Connect to provisioned Wi-Fi from NVS, or secrets.h WIFI_NETWORKS[] list, or launch Captive Portal
   initWiFiConnection();
 
+  // Configure & start Over-The-Air (ArduinoOTA) firmware updates
+  ArduinoOTA.setHostname("shelfsense");
+  ArduinoOTA.onStart([]() {
+    String type = (ArduinoOTA.getCommand() == U_FLASH) ? "sketch" : "filesystem";
+    Serial.print(F("[OTA]      Start updating "));
+    Serial.println(type);
+  });
+  ArduinoOTA.onEnd([]() {
+    Serial.println(F("\n[OTA]      Update Complete!"));
+  });
+  ArduinoOTA.onError([](ota_error_t error) {
+    Serial.printf("[OTA]      Error[%u]: ", error);
+    if (error == OTA_AUTH_ERROR) Serial.println(F("Auth Failed"));
+    else if (error == OTA_BEGIN_ERROR) Serial.println(F("Begin Failed"));
+    else if (error == OTA_CONNECT_ERROR) Serial.println(F("Connect Failed"));
+    else if (error == OTA_RECEIVE_ERROR) Serial.println(F("Receive Failed"));
+    else if (error == OTA_END_ERROR) Serial.println(F("End Failed"));
+  });
+  ArduinoOTA.begin();
+  Serial.print(F("OTA Ready! IP address: "));
+  Serial.println(WiFi.localIP());
+
   // Start NTP synchronization safely at boot
   configTime(GMT_OFFSET_SEC, DAYLIGHT_OFFSET_SEC, NTP_SERVER_1, NTP_SERVER_2);
   Serial.println(F("[TIME]     NTP synchronization started (pool.ntp.org, IST GMT+5:30)"));
@@ -6934,6 +6957,9 @@ void checkSerialCommands() {
 }
 
 void loop() {
+  // Handle Over-The-Air (ArduinoOTA) wireless firmware updates
+  ArduinoOTA.handle();
+
   // Runtime Wi-Fi supervisor & non-blocking Captive Portal handler
   handleWiFiProvisioning();
 
@@ -7017,7 +7043,7 @@ void loop() {
     return;
   }
 
-  // Read card serial number
+  // Read card serial number  
   if (!mfrc522.PICC_ReadCardSerial()) {
     delay(captivePortalRunning ? 5 : 50);
     return;
@@ -7039,3 +7065,4 @@ void loop() {
     handleBookScan(scannedUID);
   }
 }
+  
