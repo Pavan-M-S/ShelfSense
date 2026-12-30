@@ -490,6 +490,7 @@ struct CommandLogItem {
   String systemMode;
   uint32_t freeHeapBefore;
   uint32_t freeHeapAfter;
+  uint8_t retryCount = 0;
 };
 
 // Pending command logs buffer in RAM if Wi-Fi is temporarily offline
@@ -1135,8 +1136,11 @@ void firestoreSyncTask(void* pvParameters) {
   bool initialSyncDone = false;
   unsigned long lastRosterCheckTime = 0;
   unsigned long lastOfflineFlushTime = 0;
-  const unsigned long ROSTER_CHECK_INTERVAL_MS = 15000;   // Auto-sync every 15s (odd: S+B+SW, even: S only)
+  unsigned long lastCmdRetryMs = 0;
+  const unsigned long ROSTER_CHECK_INTERVAL_MS = 15000;   // Auto-sync every 15s (odd: S+B, even: S only)
   const unsigned long OFFLINE_FLUSH_INTERVAL_MS = 15000;  // Flush offline ROM logs every 15 seconds
+  const unsigned long CMD_LOG_RETRY_INTERVAL_MS = 15000;  // Backoff failed commands-log retries to avoid starving Core 0
+  const uint8_t CMD_LOG_MAX_RETRIES = 3;                  // Drop repeatedly failing CLI audit logs after 3 retries
   static const unsigned long syncCountdownMarks[] = { 13, 10, 8, 5, 4, 3, 2, 1 };
   const size_t NUM_SYNC_COUNTDOWN_MARKS = sizeof(syncCountdownMarks) / sizeof(syncCountdownMarks[0]);
   size_t nextSyncMarkIdx = 0;
@@ -1190,6 +1194,7 @@ void firestoreSyncTask(void* pvParameters) {
         triggerFlushOfflineLogs = false;
         lastOfflineFlushTime = millis();
         if (manualFlush) {
+          lastCmdRetryMs = 0; // Allow immediate retry of buffered CLI audit logs on 'flushpending'
           Serial.println(F("[FLUSH]    Immediate pending flush requested! Draining offline logs & queues..."));
         }
         flushOfflineLogsFromROM();
@@ -1287,11 +1292,12 @@ void firestoreSyncTask(void* pvParameters) {
         }
       }
 
-      // Periodic 15-second diff sync (skipped during active patron interaction or queue load):
+      // Periodic 15-second diff sync (skipped during active patron interaction or transaction log upload):
       //   - Odd cycles (1st, 3rd, 5th, ... — every 30s): Students + Books
       //   - Even cycles (2nd, 4th, 6th, ...): Students ONLY
+      //   (CLI audit logs in commandLogQueue must NOT block auto-sync.)
       if (!systemRestMode && initialSyncDone && currentState == WAITING_FOR_STUDENT &&
-          uxQueueMessagesWaiting(firestoreQueue) == 0 && uxQueueMessagesWaiting(commandLogQueue) == 0) {
+          uxQueueMessagesWaiting(firestoreQueue) == 0) {
         unsigned long elapsedSinceSyncMs = millis() - lastRosterCheckTime;
         bool nextIncludesBooks = (((sharedPeriodicSyncCycle + 1UL) % 2UL) == 1UL);
         if (elapsedSinceSyncMs < ROSTER_CHECK_INTERVAL_MS) {
@@ -1429,18 +1435,20 @@ void firestoreSyncTask(void* pvParameters) {
             Serial.println(F("[COMMANDS-LOG] Dropping duplicate/invalid command log (HTTP 400/409)."));
             delete cmdEvent;
           } else {
+            lastCmdRetryMs = millis();
             bufferPendingCommandLog(cmdEvent, "Upload failed");
-            vTaskDelay(pdMS_TO_TICKS(1000));
           }
         }
       } else {
+        lastCmdRetryMs = millis();
         bufferPendingCommandLog(cmdEvent, "Network link offline");
       }
     }
 
-    // Flush any pending command logs buffered during offline state
+    // Flush buffered command logs with 15s backoff and bounded retries so Core 0 never starves
     CommandLogItem* pendingItem = nullptr;
-    if (WiFi.status() == WL_CONNECTED && Firebase.ready()) {
+    if (WiFi.status() == WL_CONNECTED && Firebase.ready() &&
+        (lastCmdRetryMs == 0 || (millis() - lastCmdRetryMs) >= CMD_LOG_RETRY_INTERVAL_MS)) {
       if (pendingCmdMutex != NULL) xSemaphoreTake(pendingCmdMutex, portMAX_DELAY);
       if (!pendingCommandLogs.empty()) {
         pendingItem = pendingCommandLogs.front();
@@ -1451,25 +1459,32 @@ void firestoreSyncTask(void* pvParameters) {
     if (pendingItem != nullptr) {
       FirebaseJson cmdContent;
       buildCommandLogJson(pendingItem, cmdContent);
-      Serial.printf("[COMMANDS-LOG] Uploading buffered '%s'...\n", pendingItem->docId.c_str());
+      Serial.printf("[COMMANDS-LOG] Uploading buffered '%s' (attempt %u/%u)...\n",
+                    pendingItem->docId.c_str(), (unsigned)(pendingItem->retryCount + 1), (unsigned)CMD_LOG_MAX_RETRIES);
       bool pOk = Firebase.Firestore.createDocument(&fbdo, FIREBASE_PROJECT_ID, "", FIRESTORE_COMMANDS_COLLECTION, pendingItem->docId.c_str(), cmdContent.raw(), "");
       int pCode = fbdo.httpCode();
       if (pOk && pCode == 200) {
         Serial.printf("[COMMANDS-LOG] Buffered sync SUCCESS! Doc ID: '%s'\n", pendingItem->docId.c_str());
         fbdo.clear();
         delete pendingItem;
+        lastCmdRetryMs = 0;
         vTaskDelay(pdMS_TO_TICKS(150));
       } else {
         Serial.printf("[COMMANDS-LOG] Buffered sync FAILED! HTTP %d | %s\n", pCode, fbdo.errorReason().c_str());
         fbdo.clear();
+        lastCmdRetryMs = millis();
+        pendingItem->retryCount++;
         if (pCode == 400 || pCode == 409) {
           Serial.println(F("[COMMANDS-LOG] Dropping unrecoverable/duplicate retry log (HTTP 400/409) to unblock queue."));
           delete pendingItem;
+        } else if (pendingItem->retryCount >= CMD_LOG_MAX_RETRIES) {
+          Serial.printf("[COMMANDS-LOG] Dropping '%s' after %u failed retries so auto-sync stays responsive.\n",
+                        pendingItem->docId.c_str(), (unsigned)CMD_LOG_MAX_RETRIES);
+          delete pendingItem;
         } else {
           if (pendingCmdMutex != NULL) xSemaphoreTake(pendingCmdMutex, portMAX_DELAY);
-          pendingCommandLogs.insert(pendingCommandLogs.begin(), pendingItem);
+          pendingCommandLogs.push_back(pendingItem);
           if (pendingCmdMutex != NULL) xSemaphoreGive(pendingCmdMutex);
-          vTaskDelay(pdMS_TO_TICKS(2000));
         }
       }
     }
@@ -6024,7 +6039,7 @@ void setup() {
   Serial.println(F("           - 'testlcd'      : Test I2C LCD hardware & backlight [NO LCD]"));
   Serial.println(F("           - 'testserial'   : Test USB Serial UART link [NO LCD]"));
   Serial.println(F("           - 'testrfid'     : Test RC522 RFID SPI reader [NO LCD]"));
-  Serial.println(F("           - 'testswitches' : Test 4 book limit switches & mappings [NO LCD]"));
+  Serial.println(F("           - 'testswitches' : Test 6 book limit switches & mappings [NO LCD]"));
   Serial.println(F("           - 'testinternet' : Test Wi-Fi, DNS, HTTPS, NTP & Firebase [NO LCD]"));
   Serial.println(F("           System, Task Manager & Pending Tasks:"));
   Serial.println(F("           - 'all'          : ESP32 Task Manager (RAM, ROM, Core 0 & Core 1 tasks)"));
@@ -6294,7 +6309,7 @@ void checkSerialCommands() {
           execStatus = ok ? "COMPLETED" : "FAILED";
         } else if (normCmd == "testswitches" || normCmd == "testswitch" || normCmd == "switches") {
           bool ok = runLimitSwitchesTest(serialOutput);
-          actionSummary = "Tested all 4 INPUT_PULLUP series limit switch slots (8 switches) and displayed live book-to-switch mappings without displaying on LCD.";
+          actionSummary = "Tested all 6 INPUT_PULLUP series limit switch slots (12 switches) and displayed live book-to-switch mappings without displaying on LCD.";
           execStatus = ok ? "COMPLETED" : "FAILED";
         } else if (normCmd == "testinternet" || normCmd == "testfirebase") {
           bool ok = runInternetAndFirebaseTest(serialOutput);
@@ -6349,7 +6364,7 @@ void loop() {
   // Check for interactive Serial Monitor commands (e.g. typing "all", "rom", "upt", "clr", "clrupt")
   checkSerialCommands();
 
-  // Poll 4 debounced book-presence limit switch slots (8 series switches, active-LOW, non-blocking)
+  // Poll 6 debounced book-presence limit switch slots (12 series switches, active-LOW, non-blocking)
   updateLimitSwitches();
 
   // Handle clean sync completion notice from Core 0 (silent background - zero LCD interruption)
