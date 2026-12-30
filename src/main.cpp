@@ -51,19 +51,25 @@
  *       Zone 3 (LEDs 45-59): Shelf 2 (Right), Rack 2 (Top)
  *     Per-rack 3-LED book slots: [1 margin] [Slot1: +1..3] [2 gap] [Slot2: +6..8] [2 gap] [Slot3: +11..13] [1 margin]
  * 
- * 4b. BOOK PRESENCE LIMIT SWITCHES (Hardcoded in src/main.cpp — 4 Slots = 8 Switches, Series AND)
+ * 4b. BOOK PRESENCE LIMIT SWITCHES (Hardcoded in src/main.cpp — 10 Slots = 20 Switches, Series AND)
  * -----------------------------------------------------------------------------------------
  *   Layout: Rack 1 = Bottom, Rack 2 = Top | Shelf 1 = Left Side, Shelf 2 = Right Side
- *   Switch #   | ESP32 GPIO | Pull-Up       | Physical Assignment      | Notes
- *  ------------+------------+---------------+--------------------------+--------------------------
- *   Switch 1   | GPIO 32    | INPUT_PULLUP  | Shelf 1, Rack 1, Slot 1  | Book 1 on S1 R1 (2x series)
- *   Switch 2   | GPIO 33    | INPUT_PULLUP  | Shelf 1, Rack 1, Slot 2  | Book 2 on S1 R1 (2x series)
- *   Switch 3   | GPIO 14    | INPUT_PULLUP  | Shelf 1, Rack 1, Slot 3  | Book 3 on S1 R1 (2x series)
- *   Switch 4   | GPIO 16    | INPUT_PULLUP  | Shelf 1, Rack 2, Slot 1  | Book 1/3 on S1 R2 (2x series)
+ *   Switch #   | ESP32 GPIO | Pull-Up          | Physical Assignment      | Notes
+ *  ------------+------------+------------------+--------------------------+--------------------------
+ *   Switch 1   | GPIO 32    | INPUT_PULLUP     | Shelf 1, Rack 1, Slot 1  | 2x series C+NO (S1 R1)
+ *   Switch 2   | GPIO 33    | INPUT_PULLUP     | Shelf 1, Rack 1, Slot 2  | 2x series C+NO (S1 R1)
+ *   Switch 3   | GPIO 14    | INPUT_PULLUP     | Shelf 1, Rack 1, Slot 3  | 2x series C+NO (S1 R1)
+ *   Switch 4   | GPIO 16    | INPUT_PULLUP     | Shelf 1, Rack 2, Slot 1  | 2x series C+NO (S1 R2)
+ *   Switch 5   | GPIO 17    | INPUT_PULLUP     | Shelf 1, Rack 2, Slot 2  | 2x series C+NO (S1 R2)
+ *   Switch 6   | GPIO 15    | INPUT_PULLUP     | Shelf 1, Rack 2, Slot 3  | 2x series (LOW silences ROM log only)
+ *   Switch 7   | GPIO 34    | INPUT + 10kΩ ext | Shelf 2, Rack 1, Slot 1  | Input-only; ext 10kΩ to 3.3V
+ *   Switch 8   | GPIO 35    | INPUT + 10kΩ ext | Shelf 2, Rack 1, Slot 2  | Input-only; ext 10kΩ to 3.3V
+ *   Switch 9   | GPIO 36    | INPUT + 10kΩ ext | Shelf 2, Rack 1, Slot 3  | Input-only (VP); ext 10kΩ to 3.3V
+ *   Switch 10  | GPIO 39    | INPUT + 10kΩ ext | Shelf 2, Rack 2, Slot 1  | Input-only (VN); ext 10kΩ to 3.3V
  *   * Series wiring (C+NO ONLY, DO NOT use NC! Never connect switches to 5V/3.3V):
  *     ESP32 GND -> SW_A(C) -> SW_A(NO) -> SW_B(C) -> SW_B(NO) -> ESP32 GPIO
  *     BOTH pressed = LOW (PRESENT); 0 or 1 pressed = HIGH (EMPTY / OPEN), 50ms debounce.
- *     (Input-only GPIOs 34/35/36/39 require external 10kΩ pull-ups to 3.3V if added later.)
+ *     SW7-SW10 (GPIOs 34/35/36/39) have NO internal pull-up: add 10kΩ from each GPIO to 3.3V.
  * 
  * 5. INTERACTIVE SERIAL MONITOR COMMANDS (115200 Baud)
  * -----------------------------------------------------------------------------------------
@@ -82,7 +88,7 @@
  *            | testlcd      | Tests 16x2 I2C LCD bus ACK & backlight (no LCD display).
  *            | testserial   | Tests USB Serial UART 115200 link (no LCD display).
  *            | testrfid     | Tests RC522 SPI reader & antenna registers (no LCD display).
- *            | testswitches | Tests all 4 limit switches & mapped books (no LCD display).
+ *            | testswitches | Tests all 10 limit switches & mapped books (no LCD display).
  *            | testinternet | Tests Wi-Fi, DNS, HTTPS TCP:443, NTP & Firebase (no LCD).
  *  ----------+--------------+--------------------------------------------------------------
  *   System   | all          | ESP32 Task Manager: Displays live FreeRTOS tasks on Core 0 & 1,
@@ -209,10 +215,16 @@ inline esp_err_t esp_task_wdt_init(uint32_t timeout_sec, bool panic) {
 #define NUM_LEDS              60      // Total LEDs on strip (indices 0-59)
 #define LED_STRIP_BRIGHTNESS  60      // Safe brightness cap (0-255) for MB102 breadboard power supply
 // Hardcoded Limit Switch GPIOs, LED Zones & Optional UID Pinning (2-in-series AND logic, C+NO only)
-#define LIMIT_SW_1_PIN        32      // SW1 -> Shelf 1 (Left),  Rack 1 (Bottom), Slot 1
-#define LIMIT_SW_2_PIN        33      // SW2 -> Shelf 1 (Left),  Rack 1 (Bottom), Slot 2
-#define LIMIT_SW_3_PIN        14      // SW3 -> Shelf 1 (Left),  Rack 1 (Bottom), Slot 3
-#define LIMIT_SW_4_PIN        16      // SW4 -> Shelf 1 (Left),  Rack 2 (Top),    Slot 1
+#define LIMIT_SW_1_PIN        32      // SW1  -> Shelf 1 (Left),  Rack 1 (Bottom), Slot 1 (INPUT_PULLUP)
+#define LIMIT_SW_2_PIN        33      // SW2  -> Shelf 1 (Left),  Rack 1 (Bottom), Slot 2 (INPUT_PULLUP)
+#define LIMIT_SW_3_PIN        14      // SW3  -> Shelf 1 (Left),  Rack 1 (Bottom), Slot 3 (INPUT_PULLUP)
+#define LIMIT_SW_4_PIN        16      // SW4  -> Shelf 1 (Left),  Rack 2 (Top),    Slot 1 (INPUT_PULLUP)
+#define LIMIT_SW_5_PIN        17      // SW5  -> Shelf 1 (Left),  Rack 2 (Top),    Slot 2 (INPUT_PULLUP)
+#define LIMIT_SW_6_PIN        15      // SW6  -> Shelf 1 (Left),  Rack 2 (Top),    Slot 3 (INPUT_PULLUP; strapping pin, LOW silences ROM log only)
+#define LIMIT_SW_7_PIN        34      // SW7  -> Shelf 2 (Right), Rack 1 (Bottom), Slot 1 (INPUT + ext 10kΩ to 3.3V)
+#define LIMIT_SW_8_PIN        35      // SW8  -> Shelf 2 (Right), Rack 1 (Bottom), Slot 2 (INPUT + ext 10kΩ to 3.3V)
+#define LIMIT_SW_9_PIN        36      // SW9  -> Shelf 2 (Right), Rack 1 (Bottom), Slot 3 (INPUT + ext 10kΩ to 3.3V)
+#define LIMIT_SW_10_PIN       39      // SW10 -> Shelf 2 (Right), Rack 2 (Top),    Slot 1 (INPUT + ext 10kΩ to 3.3V)
 #define LIMIT_SW_ACTIVE_STATE LOW     // Active-LOW (series): LOW = BOTH switches pressed, HIGH = 0 or 1 pressed
 #define LIMIT_SW_DEBOUNCE_MS  50      // 50ms mechanical contact debounce window
 #define MAX_LIMIT_SWITCHES    16      // Array capacity for hardcoded limit switch slots
@@ -242,7 +254,7 @@ const size_t NUM_SHELF_ZONES = sizeof(shelfZones) / sizeof(shelfZones[0]);
 #define GRADIENT_CYCLE_MS     2400UL
 
 struct LimitSwitchSlot {
-  char docId[16];               // Switch label (e.g. "SW1" .. "SW4")
+  char docId[16];               // Switch label (e.g. "SW1" .. "SW10")
   uint8_t id;                   // Switch number (1..N)
   uint8_t pin;                  // ESP32 GPIO
   bool hasInternalPullup;       // true = INPUT_PULLUP; false = INPUT (external 10kΩ pull-up for 34/35/36/39)
@@ -258,26 +270,38 @@ struct LimitSwitchSlot {
   unsigned long lastChangeMs;   // Last raw state transition timestamp
 };
 
-// Hardcoded Limit Switch Table (edit pins/locations right here!)
+// Hardcoded Limit Switch Table (10 slots x 2 switches in series C+NO = 20 physical switches)
 LimitSwitchSlot limitSwitches[MAX_LIMIT_SWITCHES] = {
-  { "SW1", 1, LIMIT_SW_1_PIN, true, 1, 1, 1, true, "", "", false, false, false, 0 }, // S1 (Left)  R1 (Bottom) Slot 1
-  { "SW2", 2, LIMIT_SW_2_PIN, true, 1, 1, 2, true, "", "", false, false, false, 0 }, // S1 (Left)  R1 (Bottom) Slot 2
-  { "SW3", 3, LIMIT_SW_3_PIN, true, 1, 1, 3, true, "", "", false, false, false, 0 }, // S1 (Left)  R1 (Bottom) Slot 3
-  { "SW4", 4, LIMIT_SW_4_PIN, true, 1, 2, 1, true, "", "", false, false, false, 0 }  // S1 (Left)  R2 (Top)    Slot 1
+  { "SW1",  1,  LIMIT_SW_1_PIN,  true,  1, 1, 1, true, "", "", false, false, false, 0 }, // S1 (Left)  R1 (Bottom) Slot 1
+  { "SW2",  2,  LIMIT_SW_2_PIN,  true,  1, 1, 2, true, "", "", false, false, false, 0 }, // S1 (Left)  R1 (Bottom) Slot 2
+  { "SW3",  3,  LIMIT_SW_3_PIN,  true,  1, 1, 3, true, "", "", false, false, false, 0 }, // S1 (Left)  R1 (Bottom) Slot 3
+  { "SW4",  4,  LIMIT_SW_4_PIN,  true,  1, 2, 1, true, "", "", false, false, false, 0 }, // S1 (Left)  R2 (Top)    Slot 1
+  { "SW5",  5,  LIMIT_SW_5_PIN,  true,  1, 2, 2, true, "", "", false, false, false, 0 }, // S1 (Left)  R2 (Top)    Slot 2
+  { "SW6",  6,  LIMIT_SW_6_PIN,  true,  1, 2, 3, true, "", "", false, false, false, 0 }, // S1 (Left)  R2 (Top)    Slot 3
+  { "SW7",  7,  LIMIT_SW_7_PIN,  false, 2, 1, 1, true, "", "", false, false, false, 0 }, // S2 (Right) R1 (Bottom) Slot 1 (ext 10kΩ)
+  { "SW8",  8,  LIMIT_SW_8_PIN,  false, 2, 1, 2, true, "", "", false, false, false, 0 }, // S2 (Right) R1 (Bottom) Slot 2 (ext 10kΩ)
+  { "SW9",  9,  LIMIT_SW_9_PIN,  false, 2, 1, 3, true, "", "", false, false, false, 0 }, // S2 (Right) R1 (Bottom) Slot 3 (ext 10kΩ)
+  { "SW10", 10, LIMIT_SW_10_PIN, false, 2, 2, 1, true, "", "", false, false, false, 0 }  // S2 (Right) R2 (Top)    Slot 1 (ext 10kΩ)
 };
-volatile size_t activeLimitSwitchCount = 4;
+volatile size_t activeLimitSwitchCount = 10;
 
 // Optional hardcoded Book UID <-> Switch ID overrides (leave "" for automatic mapping by slot or shelf/rack)
 struct BookSwitchPin {
-  uint8_t switchId;     // Target Switch ID (1..4)
+  uint8_t switchId;     // Target Switch ID (1..10)
   const char* bookUID;  // Uppercase RFID UID without spaces, or "" for auto-assign
 };
 
 const BookSwitchPin BOOK_SWITCH_MAP[] = {
-  { 1, "" }, // SW1 (GPIO 32 -> Shelf 1, Rack 1, Slot 1)
-  { 2, "" }, // SW2 (GPIO 33 -> Shelf 1, Rack 1, Slot 2)
-  { 3, "" }, // SW3 (GPIO 14 -> Shelf 1, Rack 1, Slot 3)
-  { 4, "" }  // SW4 (GPIO 16 -> Shelf 1, Rack 2, Slot 1)
+  { 1,  "" }, // SW1  (GPIO 32 -> Shelf 1, Rack 1, Slot 1)
+  { 2,  "" }, // SW2  (GPIO 33 -> Shelf 1, Rack 1, Slot 2)
+  { 3,  "" }, // SW3  (GPIO 14 -> Shelf 1, Rack 1, Slot 3)
+  { 4,  "" }, // SW4  (GPIO 16 -> Shelf 1, Rack 2, Slot 1)
+  { 5,  "" }, // SW5  (GPIO 17 -> Shelf 1, Rack 2, Slot 2)
+  { 6,  "" }, // SW6  (GPIO 15 -> Shelf 1, Rack 2, Slot 3)
+  { 7,  "" }, // SW7  (GPIO 34 -> Shelf 2, Rack 1, Slot 1, ext 10kΩ)
+  { 8,  "" }, // SW8  (GPIO 35 -> Shelf 2, Rack 1, Slot 2, ext 10kΩ)
+  { 9,  "" }, // SW9  (GPIO 36 -> Shelf 2, Rack 1, Slot 3, ext 10kΩ)
+  { 10, "" }  // SW10 (GPIO 39 -> Shelf 2, Rack 2, Slot 1, ext 10kΩ)
 };
 const size_t NUM_BOOK_SWITCH_PINS = sizeof(BOOK_SWITCH_MAP) / sizeof(BOOK_SWITCH_MAP[0]);
 
@@ -1860,7 +1884,7 @@ void printAllCommandsHelp() {
     "    testled      : Green(G25) & Red(G26) LEDs [LCD] | testgreen / testred (aliases: testled green/red)\n"
     "    teststrip    : 60-LED WS2812B colors & 4 zones [LCD] | testbuzzer : Buzzer(G27) [LCD]\n"
     "    testlcd      : I2C LCD ACK & backlight [NO LCD]   | testserial : USB UART 115200 [NO LCD]\n"
-    "    testrfid     : RC522 SPI & antenna [NO LCD]       | testswitches: 4 limit switch slots (8 series, active-LOW) [NO LCD]\n"
+    "    testrfid     : RC522 SPI & antenna [NO LCD]       | testswitches: 10 limit switch slots (20 series, active-LOW) [NO LCD]\n"
     "    testinternet : Wi-Fi, DNS, HTTPS, NTP & Firebase [NO LCD] (alias: testfirebase)\n"
     "  SYSTEM & QUEUES:\n"
     "    all          : ESP32 Task Manager (Core 0/1 tasks, heap RAM, stack, ROM)\n"
