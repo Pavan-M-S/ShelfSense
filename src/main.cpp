@@ -54,18 +54,19 @@
  * 4b. BOOK PRESENCE LIMIT SWITCHES (Hardcoded in src/main.cpp — 10 Slots = 20 Switches, Series AND)
  * -----------------------------------------------------------------------------------------
  *   Layout: Rack 1 = Bottom, Rack 2 = Top | Shelf 1 = Left Side, Shelf 2 = Right Side
- *   Switch #   | ESP32 GPIO | Pull-Up          | Physical Assignment      | Notes
+ *   Mapping (Option B): BOOK_SWITCH_MAP[] binds each SW# directly to Firestore 'book-id'
+ *   Switch #   | ESP32 GPIO | Pull-Up          | Physical Assignment      | Mapped book-id
  *  ------------+------------+------------------+--------------------------+--------------------------
- *   Switch 1   | GPIO 32    | INPUT_PULLUP     | Shelf 1, Rack 1, Slot 1  | 2x series C+NO (S1 R1)
- *   Switch 2   | GPIO 33    | INPUT_PULLUP     | Shelf 1, Rack 1, Slot 2  | 2x series C+NO (S1 R1)
- *   Switch 3   | GPIO 14    | INPUT_PULLUP     | Shelf 1, Rack 1, Slot 3  | 2x series C+NO (S1 R1)
- *   Switch 4   | GPIO 16    | INPUT_PULLUP     | Shelf 1, Rack 2, Slot 1  | 2x series C+NO (S1 R2)
- *   Switch 5   | GPIO 17    | INPUT_PULLUP     | Shelf 1, Rack 2, Slot 2  | 2x series C+NO (S1 R2)
- *   Switch 6   | GPIO 15    | INPUT_PULLUP     | Shelf 1, Rack 2, Slot 3  | 2x series (LOW silences ROM log only)
- *   Switch 7   | GPIO 34    | INPUT + 10kΩ ext | Shelf 2, Rack 1, Slot 1  | Input-only; ext 10kΩ to 3.3V
- *   Switch 8   | GPIO 35    | INPUT + 10kΩ ext | Shelf 2, Rack 1, Slot 2  | Input-only; ext 10kΩ to 3.3V
- *   Switch 9   | GPIO 36    | INPUT + 10kΩ ext | Shelf 2, Rack 1, Slot 3  | Input-only (VP); ext 10kΩ to 3.3V
- *   Switch 10  | GPIO 39    | INPUT + 10kΩ ext | Shelf 2, Rack 2, Slot 1  | Input-only (VN); ext 10kΩ to 3.3V
+ *   Switch 1   | GPIO 32    | INPUT_PULLUP     | Shelf 1, Rack 1, Slot 1  | book-id 1  (2x series)
+ *   Switch 2   | GPIO 33    | INPUT_PULLUP     | Shelf 1, Rack 1, Slot 2  | book-id 2  (2x series)
+ *   Switch 3   | GPIO 14    | INPUT_PULLUP     | Shelf 1, Rack 1, Slot 3  | book-id 3  (2x series)
+ *   Switch 4   | GPIO 16    | INPUT_PULLUP     | Shelf 1, Rack 2, Slot 1  | book-id 4  (2x series)
+ *   Switch 5   | GPIO 17    | INPUT_PULLUP     | Shelf 1, Rack 2, Slot 2  | book-id 5  (2x series)
+ *   Switch 6   | GPIO 15    | INPUT_PULLUP     | Shelf 1, Rack 2, Slot 3  | book-id 6  (LOW silences ROM log)
+ *   Switch 7   | GPIO 34    | INPUT + 10kΩ ext | Shelf 2, Rack 1, Slot 1  | book-id 7  (ext 10kΩ to 3.3V)
+ *   Switch 8   | GPIO 35    | INPUT + 10kΩ ext | Shelf 2, Rack 1, Slot 2  | book-id 8  (ext 10kΩ to 3.3V)
+ *   Switch 9   | GPIO 36    | INPUT + 10kΩ ext | Shelf 2, Rack 1, Slot 3  | book-id 9  (ext 10kΩ to 3.3V)
+ *   Switch 10  | GPIO 39    | INPUT + 10kΩ ext | Shelf 2, Rack 2, Slot 1  | book-id 10 (ext 10kΩ to 3.3V)
  *   * Series wiring (C+NO ONLY, DO NOT use NC! Never connect switches to 5V/3.3V):
  *     ESP32 GND -> SW_A(C) -> SW_A(NO) -> SW_B(C) -> SW_B(NO) -> ESP32 GPIO
  *     BOTH pressed = LOW (PRESENT); 0 or 1 pressed = HIGH (EMPTY / OPEN), 50ms debounce.
@@ -285,23 +286,24 @@ LimitSwitchSlot limitSwitches[MAX_LIMIT_SWITCHES] = {
 };
 volatile size_t activeLimitSwitchCount = 10;
 
-// Optional hardcoded Book UID <-> Switch ID overrides (leave "" for automatic mapping by slot or shelf/rack)
+// Hardcoded Switch ID <-> Firestore 'book-id' mapping (Option B: edit here to assign books to switches)
+// Renaming a book or replacing its RFID tag in Firestore keeps the switch mapping intact as long as 'book-id' stays the same.
 struct BookSwitchPin {
   uint8_t switchId;     // Target Switch ID (1..10)
-  const char* bookUID;  // Uppercase RFID UID without spaces, or "" for auto-assign
+  uint8_t bookId;       // Firestore book_names 'book-id' (0 = leave switch unassigned)
 };
 
 const BookSwitchPin BOOK_SWITCH_MAP[] = {
-  { 1,  "" }, // SW1  (GPIO 32 -> Shelf 1, Rack 1, Slot 1)
-  { 2,  "" }, // SW2  (GPIO 33 -> Shelf 1, Rack 1, Slot 2)
-  { 3,  "" }, // SW3  (GPIO 14 -> Shelf 1, Rack 1, Slot 3)
-  { 4,  "" }, // SW4  (GPIO 16 -> Shelf 1, Rack 2, Slot 1)
-  { 5,  "" }, // SW5  (GPIO 17 -> Shelf 1, Rack 2, Slot 2)
-  { 6,  "" }, // SW6  (GPIO 15 -> Shelf 1, Rack 2, Slot 3)
-  { 7,  "" }, // SW7  (GPIO 34 -> Shelf 2, Rack 1, Slot 1, ext 10kΩ)
-  { 8,  "" }, // SW8  (GPIO 35 -> Shelf 2, Rack 1, Slot 2, ext 10kΩ)
-  { 9,  "" }, // SW9  (GPIO 36 -> Shelf 2, Rack 1, Slot 3, ext 10kΩ)
-  { 10, "" }  // SW10 (GPIO 39 -> Shelf 2, Rack 2, Slot 1, ext 10kΩ)
+  { 1,  1  }, // SW1  (GPIO 32 -> Shelf 1, Rack 1, Slot 1)           <- book-id 1
+  { 2,  2  }, // SW2  (GPIO 33 -> Shelf 1, Rack 1, Slot 2)           <- book-id 2
+  { 3,  3  }, // SW3  (GPIO 14 -> Shelf 1, Rack 1, Slot 3)           <- book-id 3
+  { 4,  4  }, // SW4  (GPIO 16 -> Shelf 1, Rack 2, Slot 1)           <- book-id 4
+  { 5,  5  }, // SW5  (GPIO 17 -> Shelf 1, Rack 2, Slot 2)           <- book-id 5
+  { 6,  6  }, // SW6  (GPIO 15 -> Shelf 1, Rack 2, Slot 3)           <- book-id 6
+  { 7,  7  }, // SW7  (GPIO 34 -> Shelf 2, Rack 1, Slot 1, ext 10kΩ) <- book-id 7
+  { 8,  8  }, // SW8  (GPIO 35 -> Shelf 2, Rack 1, Slot 2, ext 10kΩ) <- book-id 8
+  { 9,  9  }, // SW9  (GPIO 36 -> Shelf 2, Rack 1, Slot 3, ext 10kΩ) <- book-id 9
+  { 10, 10 }  // SW10 (GPIO 39 -> Shelf 2, Rack 2, Slot 1, ext 10kΩ) <- book-id 10
 };
 const size_t NUM_BOOK_SWITCH_PINS = sizeof(BOOK_SWITCH_MAP) / sizeof(BOOK_SWITCH_MAP[0]);
 
@@ -809,7 +811,8 @@ struct BookRecord {
   char title[128]; // Supports long titles up to 127 characters
   uint8_t shelf;   // Physical shelf location (1 = Left, 2 = Right)
   uint8_t rack;    // Physical rack location (1 = Bottom, 2 = Top)
-  uint8_t slot;    // Optional assigned limit switch # (1..MAX_LIMIT_SWITCHES, 0 = auto-assign by shelf+rack)
+  uint8_t slot;    // Optional legacy slot field (0 = unset)
+  uint8_t bookId;  // Firestore 'book-id' mapped via hardcoded BOOK_SWITCH_MAP[] (0 = unset)
   bool active;     // Active / available status
 };
 
@@ -3383,7 +3386,13 @@ bool getBookFromROM(const char* uid, BookRecord& outRecord) {
   for (int i = 0; i < (int)val.length(); i++) if (val[i] == '|') pipes++;
   int actEnd = val.length();
   outRecord.slot = 0;
-  if (pipes >= 4) {
+  outRecord.bookId = 0;
+  if (pipes >= 5) {
+    int p5 = val.lastIndexOf('|');
+    if (p5 >= 0) { String b = val.substring(p5 + 1); b.trim(); outRecord.bookId = (uint8_t)b.toInt(); actEnd = p5; }
+    int p4 = val.lastIndexOf('|', actEnd - 1);
+    if (p4 >= 0) { String s = val.substring(p4 + 1, actEnd); s.trim(); outRecord.slot = (uint8_t)s.toInt(); actEnd = p4; }
+  } else if (pipes == 4) {
     int p4 = val.lastIndexOf('|');
     if (p4 >= 0) { String s = val.substring(p4 + 1); s.trim(); outRecord.slot = (uint8_t)s.toInt(); actEnd = p4; }
   }
@@ -3463,54 +3472,76 @@ void refreshBookSwitchMappings() {
     mappedSlots[s].title[0] = '\0';
   }
 
-  // Pass 1: Honor static overrides from hardcoded BOOK_SWITCH_MAP[]
+  // Pass 1 (Option B): Strictly bind each switch listed in hardcoded BOOK_SWITCH_MAP[] to its Firestore 'book-id'
+  // Switches listed in BOOK_SWITCH_MAP[] are reserved so unmapped/inactive/duplicate books never hijack them.
+  std::vector<bool> swReserved(swCount, false);
   for (size_t p = 0; p < NUM_BOOK_SWITCH_PINS; p++) {
     uint8_t swId = BOOK_SWITCH_MAP[p].switchId;
-    const char* rawUid = BOOK_SWITCH_MAP[p].bookUID;
-    if (!rawUid || rawUid[0] == '\0') continue;
-
-    String pinUid = String(rawUid);
-    pinUid.trim();
-    pinUid.toUpperCase();
-    if (pinUid.length() == 0) continue;
+    uint8_t targetBookId = BOOK_SWITCH_MAP[p].bookId;
 
     int idx = -1;
     for (size_t s = 0; s < swCount; s++) {
-      if (swSnap[s].id == swId && swSnap[s].active) {
+      if (swSnap[s].id == swId) {
         idx = (int)s;
         break;
       }
     }
-    if (idx < 0 || swAssigned[idx]) continue;
+    if (idx < 0) continue;
+    swReserved[idx] = true;
+    if (!swSnap[idx].active || targetBookId == 0) continue;
 
-    swAssigned[idx] = true;
-    strncpy(mappedSlots[idx].uid, pinUid.c_str(), sizeof(mappedSlots[idx].uid) - 1);
-    mappedSlots[idx].uid[sizeof(mappedSlots[idx].uid) - 1] = '\0';
-
-    bool matchedRom = false;
+    // Find all synced books matching targetBookId
+    std::vector<size_t> activeMatches;
+    bool hasInactiveMatch = false;
     for (size_t i = 0; i < books.size(); i++) {
-      if (books[i].uid == pinUid) {
-        bookAssigned[i] = true;
-        matchedRom = true;
-        strncpy(mappedSlots[idx].title, books[i].rec.title, sizeof(mappedSlots[idx].title) - 1);
-        mappedSlots[idx].title[sizeof(mappedSlots[idx].title) - 1] = '\0';
-        break;
+      if (books[i].rec.bookId == targetBookId) {
+        if (books[i].rec.active) activeMatches.push_back(i);
+        else hasInactiveMatch = true;
       }
     }
-    if (!matchedRom) {
-      strncpy(mappedSlots[idx].title, "(Pinned UID)", sizeof(mappedSlots[idx].title) - 1);
-      mappedSlots[idx].title[sizeof(mappedSlots[idx].title) - 1] = '\0';
+
+    if (activeMatches.size() > 1) {
+      Serial.printf("[LIMIT-SW] ERROR: Duplicate book-id %u on %u active books! Leaving %s unassigned to prevent hijack.\n",
+                    (unsigned)targetBookId, (unsigned)activeMatches.size(), swSnap[idx].docId);
+      for (size_t m = 0; m < activeMatches.size(); m++) {
+        Serial.printf("           -> Conflict: \"%s\" [%s]\n",
+                      books[activeMatches[m]].rec.title, books[activeMatches[m]].uid.c_str());
+      }
+      continue;
     }
+
+    if (activeMatches.empty()) {
+      if (hasInactiveMatch) {
+        Serial.printf("[LIMIT-SW] WARN: %s expects book-id %u, which is INACTIVE in Firestore; leaving unassigned.\n",
+                      swSnap[idx].docId, (unsigned)targetBookId);
+      }
+      continue;
+    }
+
+    size_t bi = activeMatches[0];
+    if (books[bi].rec.shelf != swSnap[idx].shelf || books[bi].rec.rack != swSnap[idx].rack) {
+      Serial.printf("[LIMIT-SW] WARN: book-id %u (\"%s\") is S%uR%u in Firestore, but %s is S%uR%u; using switch physical location.\n",
+                    (unsigned)targetBookId, books[bi].rec.title,
+                    (unsigned)books[bi].rec.shelf, (unsigned)books[bi].rec.rack,
+                    swSnap[idx].docId, (unsigned)swSnap[idx].shelf, (unsigned)swSnap[idx].rack);
+    }
+
+    swAssigned[idx] = true;
+    bookAssigned[bi] = true;
+    strncpy(mappedSlots[idx].uid, books[bi].uid.c_str(), sizeof(mappedSlots[idx].uid) - 1);
+    mappedSlots[idx].uid[sizeof(mappedSlots[idx].uid) - 1] = '\0';
+    strncpy(mappedSlots[idx].title, books[bi].rec.title, sizeof(mappedSlots[idx].title) - 1);
+    mappedSlots[idx].title[sizeof(mappedSlots[idx].title) - 1] = '\0';
   }
 
-  // Pass 2: Honor explicit 'slot'/'switch' assignments from Firestore 'book_names'
+  // Pass 2 & Pass 3 only touch switches NOT reserved by BOOK_SWITCH_MAP[]
   for (size_t i = 0; i < books.size(); i++) {
-    if (bookAssigned[i]) continue;
+    if (bookAssigned[i] || !books[i].rec.active) continue;
     uint8_t explicitSlot = books[i].rec.slot;
     if (explicitSlot >= 1) {
       int idx = -1;
       for (size_t s = 0; s < swCount; s++) {
-        if (swSnap[s].id == explicitSlot && swSnap[s].active) {
+        if (swSnap[s].id == explicitSlot && swSnap[s].active && !swReserved[s]) {
           idx = (int)s;
           break;
         }
@@ -3526,11 +3557,11 @@ void refreshBookSwitchMappings() {
     }
   }
 
-  // Pass 3: Auto-map remaining books sequentially to free active switches matching their (shelf, rack)
+  // Pass 3: Auto-map remaining active books only to unreserved free switches matching (shelf, rack)
   for (size_t i = 0; i < books.size(); i++) {
-    if (bookAssigned[i]) continue;
+    if (bookAssigned[i] || !books[i].rec.active) continue;
     for (size_t s = 0; s < swCount; s++) {
-      if (swSnap[s].active && !swAssigned[s] &&
+      if (swSnap[s].active && !swReserved[s] && !swAssigned[s] &&
           swSnap[s].shelf == books[i].rec.shelf &&
           swSnap[s].rack == books[i].rec.rack) {
         swAssigned[s] = true;
@@ -3813,7 +3844,7 @@ static void printROMBooksSection(const char* hdr, const char* indent, bool showS
       Serial.printf("%s[%u] UID: %s | Error reading book record\n", indent, (unsigned)(i + 1), bookUids[i].c_str());
       continue;
     }
-    Serial.printf("%s[%u] UID: %s | Title: \"%s\" | S%u R%u", indent, (unsigned)(i + 1), bookUids[i].c_str(), bRec.title, bRec.shelf, bRec.rack);
+    Serial.printf("%s[%u] UID: %s | book-id: %u | Title: \"%s\" | S%u R%u", indent, (unsigned)(i + 1), bookUids[i].c_str(), (unsigned)bRec.bookId, bRec.title, bRec.shelf, bRec.rack);
     if (showSwitch) {
       int swIdx = findLimitSwitchForBook(bookUids[i].c_str());
       if (swIdx >= 0) Serial.printf(" | SW#%u(G%u:%s)", limitSwitches[swIdx].id, limitSwitches[swIdx].pin, limitSwitches[swIdx].present ? "PRESENT" : "EMPTY");
@@ -4512,17 +4543,18 @@ bool syncStudentsFromCloud() { bool unused = false; return compareAndSyncRoster(
 bool compareAndSyncBooks(bool isBoot, bool &outDiffDetected) {
   outDiffDetected = false;
   if (WiFi.status() != WL_CONNECTED || !Firebase.ready()) return false;
-  struct BookEntry { String uid, title; uint8_t shelf, rack, slot; bool active; };
+  struct BookEntry { String uid, title; uint8_t shelf, rack, slot, bookId; bool active; };
   std::vector<BookEntry> romList, cloudList;
   for (auto& uid : getAllROMBookUIDs()) {
     BookRecord rec;
-    if (getBookFromROM(uid.c_str(), rec)) romList.push_back({uid, String(rec.title), rec.shelf, rec.rack, rec.slot, rec.active});
+    if (getBookFromROM(uid.c_str(), rec)) romList.push_back({uid, String(rec.title), rec.shelf, rec.rack, rec.slot, rec.bookId, rec.active});
   }
   std::vector<String> rawDocs;
   if (!fetchFirestoreCollectionDocs(FIRESTORE_BOOKS, "BOOK-SYNC", rawDocs)) return false;
-  static const char* const shelfN[] = {"shelf"};
-  static const char* const rackN[]  = {"rack"};
-  static const char* const slotN[]  = {"slot", "switch"};
+  static const char* const shelfN[]  = {"shelf"};
+  static const char* const rackN[]   = {"rack"};
+  static const char* const slotN[]   = {"slot", "switch"};
+  static const char* const bookIdN[] = {"book-id", "bookId", "book_id"};
   size_t parseErrors = 0;
   for (auto& raw : rawDocs) {
     FirebaseJson docJson;
@@ -4537,12 +4569,14 @@ bool compareAndSyncBooks(bool isBoot, bool &outDiffDetected) {
                    ((docJson.get(nd, "fields/name/stringValue") && nd.success) ? nd.stringValue : "");
     title.trim();
     if (uid.length() == 0 || title.length() == 0) continue;
-    bool sf = false, rf = false, slf = false;
-    uint8_t shelf = parseFirestoreIntField(docJson, shelfN, 1, 1, sf);
-    uint8_t rack  = parseFirestoreIntField(docJson, rackN, 1, 1, rf);
-    uint8_t slot  = parseFirestoreIntField(docJson, slotN, 2, 0, slf);
+    bool sf = false, rf = false, slf = false, bidf = false;
+    uint8_t shelf  = parseFirestoreIntField(docJson, shelfN, 1, 1, sf);
+    uint8_t rack   = parseFirestoreIntField(docJson, rackN, 1, 1, rf);
+    uint8_t slot   = parseFirestoreIntField(docJson, slotN, 2, 0, slf);
+    uint8_t bookId = parseFirestoreIntField(docJson, bookIdN, 3, 0, bidf);
     if (!sf || !rf) Serial.printf("[BOOK-SYNC] WARN: Book %s missing shelf/rack; defaulting to 1.\n", uid.c_str());
-    cloudList.push_back({uid, title, shelf, rack, slot, parseFirestoreActiveField(docJson)});
+    if (!bidf) Serial.printf("[BOOK-SYNC] WARN: Book %s (\"%s\") missing 'book-id'; defaulting to 0.\n", uid.c_str(), title.c_str());
+    cloudList.push_back({uid, title, shelf, rack, slot, bookId, parseFirestoreActiveField(docJson)});
   }
   if (parseErrors > 0) {
     Serial.printf("[BOOK-SYNC] WARN: %u book doc(s) failed to parse. Aborting NVS update to avoid partial wipe!\n",
@@ -4553,11 +4587,23 @@ bool compareAndSyncBooks(bool isBoot, bool &outDiffDetected) {
     Serial.println(F("[BOOK-SYNC] WARN: Firestore returned docs but 0 valid books parsed. Aborting NVS update to prevent wipe!"));
     return false;
   }
+  // Warn loudly on duplicate active book-id values (refreshBookSwitchMappings also blocks hijack)
+  for (size_t i = 0; i < cloudList.size(); i++) {
+    if (!cloudList[i].active || cloudList[i].bookId == 0) continue;
+    for (size_t j = i + 1; j < cloudList.size(); j++) {
+      if (cloudList[j].active && cloudList[j].bookId == cloudList[i].bookId) {
+        Serial.printf("[BOOK-SYNC] ERROR: Duplicate active book-id %u on \"%s\" [%s] and \"%s\" [%s]!\n",
+                      (unsigned)cloudList[i].bookId,
+                      cloudList[i].title.c_str(), cloudList[i].uid.c_str(),
+                      cloudList[j].title.c_str(), cloudList[j].uid.c_str());
+      }
+    }
+  }
   bool diff = (romList.size() != cloudList.size());
   if (!diff) {
     for (auto& c : cloudList) {
       auto it = std::find_if(romList.begin(), romList.end(), [&](const BookEntry& r) { return r.uid == c.uid; });
-      if (it == romList.end() || it->title != c.title || it->shelf != c.shelf || it->rack != c.rack || it->slot != c.slot || it->active != c.active) {
+      if (it == romList.end() || it->title != c.title || it->shelf != c.shelf || it->rack != c.rack || it->slot != c.slot || it->bookId != c.bookId || it->active != c.active) {
         diff = true; break;
       }
     }
@@ -4568,10 +4614,10 @@ bool compareAndSyncBooks(bool isBoot, bool &outDiffDetected) {
     bookPrefs.clear();
     String idx = "";
     for (auto& c : cloudList) {
-      bookPrefs.putString(c.uid.c_str(), c.title + "|" + String(c.shelf) + "|" + String(c.rack) + "|" + (c.active ? "1" : "0") + "|" + String(c.slot));
+      bookPrefs.putString(c.uid.c_str(), c.title + "|" + String(c.shelf) + "|" + String(c.rack) + "|" + (c.active ? "1" : "0") + "|" + String(c.slot) + "|" + String(c.bookId));
       if (idx.length() > 0) idx += ",";
       idx += c.uid;
-      Serial.printf("[BOOK-SYNC] Cached: \"%s\" [%s | S%u R%u Slot %u | Active:%s]\n", c.title.c_str(), c.uid.c_str(), c.shelf, c.rack, c.slot, c.active ? "true" : "false");
+      Serial.printf("[BOOK-SYNC] Cached: \"%s\" [%s | book-id:%u | S%u R%u Slot %u | Active:%s]\n", c.title.c_str(), c.uid.c_str(), (unsigned)c.bookId, c.shelf, c.rack, c.slot, c.active ? "true" : "false");
     }
     bookPrefs.putString("__uids__", idx);
     xSemaphoreGive(nvsMutex);
@@ -4934,6 +4980,8 @@ void handleBookScan(const char* uid) {
       portENTER_CRITICAL(&limitSwMux);
       if (targetSwIndices[0] >= 0 && (size_t)targetSwIndices[0] < activeLimitSwitchCount) {
         targetSlot = limitSwitches[targetSwIndices[0]].slot;
+        int swZoneIdx = findShelfZoneIndex(limitSwitches[targetSwIndices[0]].shelf, limitSwitches[targetSwIndices[0]].rack);
+        if (swZoneIdx >= 0) targetZoneIndex = swZoneIdx;
       }
       portEXIT_CRITICAL(&limitSwMux);
     } else if (foundBook.slot >= 1 && foundBook.slot <= 3) {
