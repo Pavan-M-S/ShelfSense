@@ -37,40 +37,34 @@
  *   Green LED  | Anode (+) [Long leg] | GPIO 25    | YES           | Configurable (GREEN_LED_PIN)
  *              | Cathode (-)          | GND        | No (Fixed)    | Connect with 220Ω resistor
  * 
- * 4. WS2812B ADDRESSABLE LED STRIP (60 LEDs, Adafruit_NeoPixel)
+ * 4. WS2812B ADDRESSABLE LED STRIP (30 LEDs, Adafruit_NeoPixel)
  * -----------------------------------------------------------------------------------------
  *   Strip Pin  | ESP32 / Power        | Configurable? | Notes
  *  ------------+----------------------+---------------+----------------------------------
  *   DIN (Data) | GPIO 13              | YES           | Configurable (LED_STRIP_PIN); 330-470Ω resistor
  *   5V (VCC)   | External 5V / MB102  | No (Power)    | Brightness capped at 60/255 for MB102
  *   GND        | Common GND           | No (Fixed)    | Must share common GND with ESP32
- *   * Cut 60-LED strip into 4 x 15-LED pieces (cut after LED 15, 30, 45; daisy-chain DOUT->DIN):
- *       Zone 0 (LEDs  0-14): Shelf 1 (Left),  Rack 1 (Bottom)
- *       Zone 1 (LEDs 15-29): Shelf 1 (Left),  Rack 2 (Top)
- *       Zone 2 (LEDs 30-44): Shelf 2 (Right), Rack 1 (Bottom)
- *       Zone 3 (LEDs 45-59): Shelf 2 (Right), Rack 2 (Top)
+ *   * Cut 60-LED strip once after LED 15 to get 2 x 15-LED pieces (keep LEDs 30-59 as spare; DOUT->DIN):
+ *       Zone 0 (LEDs  0-14): Shelf 1, Rack 1 (Bottom)
+ *       Zone 1 (LEDs 15-29): Shelf 1, Rack 2 (Top)
  *     Per-rack 3-LED book slots: [1 margin] [Slot1: +1..3] [2 gap] [Slot2: +6..8] [2 gap] [Slot3: +11..13] [1 margin]
  * 
- * 4b. BOOK PRESENCE LIMIT SWITCHES (Hardcoded in src/main.cpp — 10 Slots = 20 Switches, Series AND)
+ * 4b. BOOK PRESENCE LIMIT SWITCHES (Hardcoded in src/main.cpp — 6 Slots = 12 Switches, Series AND)
  * -----------------------------------------------------------------------------------------
- *   Layout: Rack 1 = Bottom, Rack 2 = Top | Shelf 1 = Left Side, Shelf 2 = Right Side
+ *   Layout: 1 Shelf (Shelf 1), 2 Racks (Rack 1 = Bottom, Rack 2 = Top), 3 Books per Rack
  *   Mapping (Option B): BOOK_SWITCH_MAP[] binds each SW# directly to Firestore 'book-id'
- *   Switch #   | ESP32 GPIO | Pull-Up          | Physical Assignment      | Mapped book-id
- *  ------------+------------+------------------+--------------------------+--------------------------
- *   Switch 1   | GPIO 32    | INPUT_PULLUP     | Shelf 1, Rack 1, Slot 1  | book-id 1  (2x series)
- *   Switch 2   | GPIO 33    | INPUT_PULLUP     | Shelf 1, Rack 1, Slot 2  | book-id 2  (2x series)
- *   Switch 3   | GPIO 14    | INPUT_PULLUP     | Shelf 1, Rack 1, Slot 3  | book-id 3  (2x series)
- *   Switch 4   | GPIO 16    | INPUT_PULLUP     | Shelf 1, Rack 2, Slot 1  | book-id 4  (2x series)
- *   Switch 5   | GPIO 17    | INPUT_PULLUP     | Shelf 1, Rack 2, Slot 2  | book-id 5  (2x series)
- *   Switch 6   | GPIO 15    | INPUT_PULLUP     | Shelf 1, Rack 2, Slot 3  | book-id 6  (LOW silences ROM log)
- *   Switch 7   | GPIO 34    | INPUT + 10kΩ ext | Shelf 2, Rack 1, Slot 1  | book-id 7  (ext 10kΩ to 3.3V)
- *   Switch 8   | GPIO 35    | INPUT + 10kΩ ext | Shelf 2, Rack 1, Slot 2  | book-id 8  (ext 10kΩ to 3.3V)
- *   Switch 9   | GPIO 36    | INPUT + 10kΩ ext | Shelf 2, Rack 1, Slot 3  | book-id 9  (ext 10kΩ to 3.3V)
- *   Switch 10  | GPIO 39    | INPUT + 10kΩ ext | Shelf 2, Rack 2, Slot 1  | book-id 10 (ext 10kΩ to 3.3V)
+ *   Switch #   | ESP32 GPIO | Pull-Up      | Physical Assignment      | Mapped book-id
+ *  ------------+------------+--------------+--------------------------+--------------------------
+ *   Switch 1   | GPIO 32    | INPUT_PULLUP | Shelf 1, Rack 1, Slot 1  | book-id 1 (2x series)
+ *   Switch 2   | GPIO 33    | INPUT_PULLUP | Shelf 1, Rack 1, Slot 2  | book-id 2 (2x series)
+ *   Switch 3   | GPIO 14    | INPUT_PULLUP | Shelf 1, Rack 1, Slot 3  | book-id 3 (2x series)
+ *   Switch 4   | GPIO 16    | INPUT_PULLUP | Shelf 1, Rack 2, Slot 1  | book-id 4 (2x series)
+ *   Switch 5   | GPIO 17    | INPUT_PULLUP | Shelf 1, Rack 2, Slot 2  | book-id 5 (2x series)
+ *   Switch 6   | GPIO 15    | INPUT_PULLUP | Shelf 1, Rack 2, Slot 3  | book-id 6 (LOW silences ROM log)
  *   * Series wiring (C+NO ONLY, DO NOT use NC! Never connect switches to 5V/3.3V):
  *     ESP32 GND -> SW_A(C) -> SW_A(NO) -> SW_B(C) -> SW_B(NO) -> ESP32 GPIO
  *     BOTH pressed = LOW (PRESENT); 0 or 1 pressed = HIGH (EMPTY / OPEN), 50ms debounce.
- *     SW7-SW10 (GPIOs 34/35/36/39) have NO internal pull-up: add 10kΩ from each GPIO to 3.3V.
+ *     All 6 slots use built-in INPUT_PULLUP (no external 10kΩ pull-up resistors needed).
  * 
  * 5. INTERACTIVE SERIAL MONITOR COMMANDS (115200 Baud)
  * -----------------------------------------------------------------------------------------
@@ -84,12 +78,12 @@
  *   Tests    | testled      | Tests both Green (GPIO25) & Red (GPIO26) LEDs (shown on LCD).
  *            | testgreen    | Tests Green LED (GPIO25) only (shown on LCD). Alias: testled green
  *            | testred      | Tests Red LED (GPIO26) only (shown on LCD). Alias: testled red
- *            | teststrip    | Tests 60-LED WS2812B strip colors & zones (shown on LCD).
+ *            | teststrip    | Tests 30-LED WS2812B strip colors & 2 zones (shown on LCD).
  *            | testbuzzer   | Tests Active Buzzer on GPIO27 (shown on LCD).
  *            | testlcd      | Tests 16x2 I2C LCD bus ACK & backlight (no LCD display).
  *            | testserial   | Tests USB Serial UART 115200 link (no LCD display).
  *            | testrfid     | Tests RC522 SPI reader & antenna registers (no LCD display).
- *            | testswitches | Tests all 10 limit switches & mapped books (no LCD display).
+ *            | testswitches | Tests all 6 limit switches & mapped books (no LCD display).
  *            | testinternet | Tests Wi-Fi, DNS, HTTPS TCP:443, NTP & Firebase (no LCD).
  *  ----------+--------------+--------------------------------------------------------------
  *   System   | all          | ESP32 Task Manager: Displays live FreeRTOS tasks on Core 0 & 1,
@@ -211,37 +205,31 @@ inline esp_err_t esp_task_wdt_init(uint32_t timeout_sec, bool panic) {
 #define RED_LED_PIN           26      // Error / Alert Red LED pin (220Ω resistor)
 #define GREEN_LED_PIN         25      // Success / Location Green LED pin (220Ω resistor)
 
-// WS2812B Addressable LED Strip Configuration (60 LEDs)
+// WS2812B Addressable LED Strip Configuration (30 LEDs = 2 x 15-LED racks)
 #define LED_STRIP_PIN         13      // Data In (DIN) pin for WS2812B LED strip
-#define NUM_LEDS              60      // Total LEDs on strip (indices 0-59)
+#define NUM_LEDS              30      // Total LEDs on strip (indices 0-29; cut 60-LED strip after LED 15)
 #define LED_STRIP_BRIGHTNESS  60      // Safe brightness cap (0-255) for MB102 breadboard power supply
-// Hardcoded Limit Switch GPIOs, LED Zones & Optional UID Pinning (2-in-series AND logic, C+NO only)
-#define LIMIT_SW_1_PIN        32      // SW1  -> Shelf 1 (Left),  Rack 1 (Bottom), Slot 1 (INPUT_PULLUP)
-#define LIMIT_SW_2_PIN        33      // SW2  -> Shelf 1 (Left),  Rack 1 (Bottom), Slot 2 (INPUT_PULLUP)
-#define LIMIT_SW_3_PIN        14      // SW3  -> Shelf 1 (Left),  Rack 1 (Bottom), Slot 3 (INPUT_PULLUP)
-#define LIMIT_SW_4_PIN        16      // SW4  -> Shelf 1 (Left),  Rack 2 (Top),    Slot 1 (INPUT_PULLUP)
-#define LIMIT_SW_5_PIN        17      // SW5  -> Shelf 1 (Left),  Rack 2 (Top),    Slot 2 (INPUT_PULLUP)
-#define LIMIT_SW_6_PIN        15      // SW6  -> Shelf 1 (Left),  Rack 2 (Top),    Slot 3 (INPUT_PULLUP; strapping pin, LOW silences ROM log only)
-#define LIMIT_SW_7_PIN        34      // SW7  -> Shelf 2 (Right), Rack 1 (Bottom), Slot 1 (INPUT + ext 10kΩ to 3.3V)
-#define LIMIT_SW_8_PIN        35      // SW8  -> Shelf 2 (Right), Rack 1 (Bottom), Slot 2 (INPUT + ext 10kΩ to 3.3V)
-#define LIMIT_SW_9_PIN        36      // SW9  -> Shelf 2 (Right), Rack 1 (Bottom), Slot 3 (INPUT + ext 10kΩ to 3.3V)
-#define LIMIT_SW_10_PIN       39      // SW10 -> Shelf 2 (Right), Rack 2 (Top),    Slot 1 (INPUT + ext 10kΩ to 3.3V)
+// Hardcoded Limit Switch GPIOs, LED Zones & book-id Mapping (6 slots x 2-in-series AND logic, C+NO only)
+#define LIMIT_SW_1_PIN        32      // SW1 -> Shelf 1, Rack 1 (Bottom), Slot 1 (INPUT_PULLUP)
+#define LIMIT_SW_2_PIN        33      // SW2 -> Shelf 1, Rack 1 (Bottom), Slot 2 (INPUT_PULLUP)
+#define LIMIT_SW_3_PIN        14      // SW3 -> Shelf 1, Rack 1 (Bottom), Slot 3 (INPUT_PULLUP)
+#define LIMIT_SW_4_PIN        16      // SW4 -> Shelf 1, Rack 2 (Top),    Slot 1 (INPUT_PULLUP)
+#define LIMIT_SW_5_PIN        17      // SW5 -> Shelf 1, Rack 2 (Top),    Slot 2 (INPUT_PULLUP)
+#define LIMIT_SW_6_PIN        15      // SW6 -> Shelf 1, Rack 2 (Top),    Slot 3 (INPUT_PULLUP; strapping pin, LOW silences ROM log only)
 #define LIMIT_SW_ACTIVE_STATE LOW     // Active-LOW (series): LOW = BOTH switches pressed, HIGH = 0 or 1 pressed
 #define LIMIT_SW_DEBOUNCE_MS  50      // 50ms mechanical contact debounce window
 #define MAX_LIMIT_SWITCHES    16      // Array capacity for hardcoded limit switch slots
 
 struct ShelfZone {
-  uint8_t shelf;        // Shelf number (1 = Left, 2 = Right)
+  uint8_t shelf;        // Shelf number (1 = Single Shelf)
   uint8_t rack;         // Rack number  (1 = Bottom, 2 = Top)
-  uint16_t startLed;    // Inclusive start LED index (0..59)
-  uint16_t endLed;      // Inclusive end LED index (0..59)
+  uint16_t startLed;    // Inclusive start LED index (0..29)
+  uint16_t endLed;      // Inclusive end LED index (0..29)
 };
 
 const ShelfZone shelfZones[] = {
-  { 1, 1,  0, 14 }, // Zone 0: Shelf 1 (Left),  Rack 1 (Bottom) (LEDs  0-14)
-  { 1, 2, 15, 29 }, // Zone 1: Shelf 1 (Left),  Rack 2 (Top)    (LEDs 15-29)
-  { 2, 1, 30, 44 }, // Zone 2: Shelf 2 (Right), Rack 1 (Bottom) (LEDs 30-44)
-  { 2, 2, 45, 59 }  // Zone 3: Shelf 2 (Right), Rack 2 (Top)    (LEDs 45-59)
+  { 1, 1,  0, 14 }, // Zone 0: Shelf 1, Rack 1 (Bottom) (LEDs  0-14)
+  { 1, 2, 15, 29 }  // Zone 1: Shelf 1, Rack 2 (Top)    (LEDs 15-29)
 };
 const size_t NUM_SHELF_ZONES = sizeof(shelfZones) / sizeof(shelfZones[0]);
 
@@ -255,7 +243,7 @@ const size_t NUM_SHELF_ZONES = sizeof(shelfZones) / sizeof(shelfZones[0]);
 #define GRADIENT_CYCLE_MS     2400UL
 
 struct LimitSwitchSlot {
-  char docId[16];               // Switch label (e.g. "SW1" .. "SW10")
+  char docId[16];               // Switch label (e.g. "SW1" .. "SW6")
   uint8_t id;                   // Switch number (1..N)
   uint8_t pin;                  // ESP32 GPIO
   bool hasInternalPullup;       // true = INPUT_PULLUP; false = INPUT (external 10kΩ pull-up for 34/35/36/39)
@@ -271,39 +259,31 @@ struct LimitSwitchSlot {
   unsigned long lastChangeMs;   // Last raw state transition timestamp
 };
 
-// Hardcoded Limit Switch Table (10 slots x 2 switches in series C+NO = 20 physical switches)
+// Hardcoded Limit Switch Table (1 shelf, 2 racks, 6 slots x 2 switches in series C+NO = 12 physical switches)
 LimitSwitchSlot limitSwitches[MAX_LIMIT_SWITCHES] = {
-  { "SW1",  1,  LIMIT_SW_1_PIN,  true,  1, 1, 1, true, "", "", false, false, false, 0 }, // S1 (Left)  R1 (Bottom) Slot 1
-  { "SW2",  2,  LIMIT_SW_2_PIN,  true,  1, 1, 2, true, "", "", false, false, false, 0 }, // S1 (Left)  R1 (Bottom) Slot 2
-  { "SW3",  3,  LIMIT_SW_3_PIN,  true,  1, 1, 3, true, "", "", false, false, false, 0 }, // S1 (Left)  R1 (Bottom) Slot 3
-  { "SW4",  4,  LIMIT_SW_4_PIN,  true,  1, 2, 1, true, "", "", false, false, false, 0 }, // S1 (Left)  R2 (Top)    Slot 1
-  { "SW5",  5,  LIMIT_SW_5_PIN,  true,  1, 2, 2, true, "", "", false, false, false, 0 }, // S1 (Left)  R2 (Top)    Slot 2
-  { "SW6",  6,  LIMIT_SW_6_PIN,  true,  1, 2, 3, true, "", "", false, false, false, 0 }, // S1 (Left)  R2 (Top)    Slot 3
-  { "SW7",  7,  LIMIT_SW_7_PIN,  false, 2, 1, 1, true, "", "", false, false, false, 0 }, // S2 (Right) R1 (Bottom) Slot 1 (ext 10kΩ)
-  { "SW8",  8,  LIMIT_SW_8_PIN,  false, 2, 1, 2, true, "", "", false, false, false, 0 }, // S2 (Right) R1 (Bottom) Slot 2 (ext 10kΩ)
-  { "SW9",  9,  LIMIT_SW_9_PIN,  false, 2, 1, 3, true, "", "", false, false, false, 0 }, // S2 (Right) R1 (Bottom) Slot 3 (ext 10kΩ)
-  { "SW10", 10, LIMIT_SW_10_PIN, false, 2, 2, 1, true, "", "", false, false, false, 0 }  // S2 (Right) R2 (Top)    Slot 1 (ext 10kΩ)
+  { "SW1", 1, LIMIT_SW_1_PIN, true, 1, 1, 1, true, "", "", false, false, false, 0 }, // S1 R1 (Bottom) Slot 1
+  { "SW2", 2, LIMIT_SW_2_PIN, true, 1, 1, 2, true, "", "", false, false, false, 0 }, // S1 R1 (Bottom) Slot 2
+  { "SW3", 3, LIMIT_SW_3_PIN, true, 1, 1, 3, true, "", "", false, false, false, 0 }, // S1 R1 (Bottom) Slot 3
+  { "SW4", 4, LIMIT_SW_4_PIN, true, 1, 2, 1, true, "", "", false, false, false, 0 }, // S1 R2 (Top)    Slot 1
+  { "SW5", 5, LIMIT_SW_5_PIN, true, 1, 2, 2, true, "", "", false, false, false, 0 }, // S1 R2 (Top)    Slot 2
+  { "SW6", 6, LIMIT_SW_6_PIN, true, 1, 2, 3, true, "", "", false, false, false, 0 }  // S1 R2 (Top)    Slot 3
 };
-volatile size_t activeLimitSwitchCount = 10;
+volatile size_t activeLimitSwitchCount = 6;
 
 // Hardcoded Switch ID <-> Firestore 'book-id' mapping (Option B: edit here to assign books to switches)
 // Renaming a book or replacing its RFID tag in Firestore keeps the switch mapping intact as long as 'book-id' stays the same.
 struct BookSwitchPin {
-  uint8_t switchId;     // Target Switch ID (1..10)
+  uint8_t switchId;     // Target Switch ID (1..6)
   uint8_t bookId;       // Firestore book_names 'book-id' (0 = leave switch unassigned)
 };
 
 const BookSwitchPin BOOK_SWITCH_MAP[] = {
-  { 1,  1  }, // SW1  (GPIO 32 -> Shelf 1, Rack 1, Slot 1)           <- book-id 1
-  { 2,  2  }, // SW2  (GPIO 33 -> Shelf 1, Rack 1, Slot 2)           <- book-id 2
-  { 3,  3  }, // SW3  (GPIO 14 -> Shelf 1, Rack 1, Slot 3)           <- book-id 3
-  { 4,  4  }, // SW4  (GPIO 16 -> Shelf 1, Rack 2, Slot 1)           <- book-id 4
-  { 5,  5  }, // SW5  (GPIO 17 -> Shelf 1, Rack 2, Slot 2)           <- book-id 5
-  { 6,  6  }, // SW6  (GPIO 15 -> Shelf 1, Rack 2, Slot 3)           <- book-id 6
-  { 7,  7  }, // SW7  (GPIO 34 -> Shelf 2, Rack 1, Slot 1, ext 10kΩ) <- book-id 7
-  { 8,  8  }, // SW8  (GPIO 35 -> Shelf 2, Rack 1, Slot 2, ext 10kΩ) <- book-id 8
-  { 9,  9  }, // SW9  (GPIO 36 -> Shelf 2, Rack 1, Slot 3, ext 10kΩ) <- book-id 9
-  { 10, 10 }  // SW10 (GPIO 39 -> Shelf 2, Rack 2, Slot 1, ext 10kΩ) <- book-id 10
+  { 1, 1 }, // SW1 (GPIO 32 -> Shelf 1, Rack 1, Slot 1) <- book-id 1
+  { 2, 2 }, // SW2 (GPIO 33 -> Shelf 1, Rack 1, Slot 2) <- book-id 2
+  { 3, 3 }, // SW3 (GPIO 14 -> Shelf 1, Rack 1, Slot 3) <- book-id 3
+  { 4, 4 }, // SW4 (GPIO 16 -> Shelf 1, Rack 2, Slot 1) <- book-id 4
+  { 5, 5 }, // SW5 (GPIO 17 -> Shelf 1, Rack 2, Slot 2) <- book-id 5
+  { 6, 6 }  // SW6 (GPIO 15 -> Shelf 1, Rack 2, Slot 3) <- book-id 6
 };
 const size_t NUM_BOOK_SWITCH_PINS = sizeof(BOOK_SWITCH_MAP) / sizeof(BOOK_SWITCH_MAP[0]);
 
@@ -315,7 +295,7 @@ const size_t NUM_BOOK_SWITCH_PINS = sizeof(BOOK_SWITCH_MAP) / sizeof(BOOK_SWITCH
 // Session & Return Placement Timeout Configuration
 #define SESSION_TIMEOUT_MS         18000   // 18-second non-blocking inactivity window for book scanning
 #define BOOK_PLACEMENT_TIMEOUT_MS  18000   // 18-second waiting window to physically keep book on shelf/rack switch
-#define WRONG_SHELF_ALERT_ON_MS    220     // Full alert ON pulse (buzzer + red LED + all-60-LED red flash)
+#define WRONG_SHELF_ALERT_ON_MS    220     // Full alert ON pulse (buzzer + red LED + all-30-LED red flash)
 #define WRONG_SHELF_ALERT_OFF_MS   160     // Full alert OFF gap (target book slot green guide stays visible)
 #define WRONG_SHELF_LCD_TOGGLE_MS  1500    // Alternate wrong-spot notice & move-to guidance on 16x2 LCD
 #define WRONG_SHELF_SERIAL_LOG_MS  2000    // Periodic Serial Monitor reminder while wrong-shelf alarm is active
@@ -354,7 +334,7 @@ MFRC522 mfrc522(SS_PIN, RST_PIN);
 // LiquidCrystal_I2C instance communicating over standard I2C (SDA=21, SCL=22)
 LiquidCrystal_I2C lcd(LCD_I2C_ADDR, LCD_COLUMNS, LCD_ROWS);
 
-// Adafruit_NeoPixel instance for 60-LED WS2812B shelf guidance strip (GPIO 13)
+// Adafruit_NeoPixel instance for 30-LED WS2812B shelf guidance strip (GPIO 13)
 Adafruit_NeoPixel strip(NUM_LEDS, LED_STRIP_PIN, NEO_GRB + NEO_KHZ800);
 
 // Mobizt Firebase Data Objects (Dedicated to Core 0 background Firestore worker)
@@ -1675,7 +1655,7 @@ uint32_t stripColor(uint8_t r, uint8_t g, uint8_t b) {
   return strip.Color(calibratedR, scaledG, scaledB);
 }
 
-// Turns off all 60 LEDs on the WS2812B strip
+// Turns off all 30 LEDs on the WS2812B strip
 void clearLedStrip() {
   activeLedZone = -1;
   strip.clear();
@@ -1776,7 +1756,7 @@ static void renderBookSlotWithGradient(int zoneIndex, uint8_t slot, uint32_t boo
 }
 
 // Renders full-strip blinking RED alert when a book is placed on a wrong switch.
-// ON phase : all 60 LEDs calibrated RED (unmistakable full alert).
+// ON phase : all 30 LEDs calibrated RED (unmistakable full alert).
 // OFF phase: only the correct target slot's 3 LEDs (or target zone) shine GREEN as a placement guide.
 static void renderWrongShelfAlertStrip(bool redOn, int targetZoneIndex, uint8_t targetSlot) {
   if (redOn) {
@@ -1885,9 +1865,9 @@ void printAllCommandsHelp() {
     "  TESTS:\n"
     "    testall      : Test ALL devices (LEDs, Buzzer, Strip, LCD, RFID, Serial, Switches, NVS, Wi-Fi)\n"
     "    testled      : Green(G25) & Red(G26) LEDs [LCD] | testgreen / testred (aliases: testled green/red)\n"
-    "    teststrip    : 60-LED WS2812B colors & 4 zones [LCD] | testbuzzer : Buzzer(G27) [LCD]\n"
+    "    teststrip    : 30-LED WS2812B colors & 2 zones [LCD] | testbuzzer : Buzzer(G27) [LCD]\n"
     "    testlcd      : I2C LCD ACK & backlight [NO LCD]   | testserial : USB UART 115200 [NO LCD]\n"
-    "    testrfid     : RC522 SPI & antenna [NO LCD]       | testswitches: 10 limit switch slots (20 series, active-LOW) [NO LCD]\n"
+    "    testrfid     : RC522 SPI & antenna [NO LCD]       | testswitches: 6 limit switch slots (12 series, active-LOW) [NO LCD]\n"
     "    testinternet : Wi-Fi, DNS, HTTPS, NTP & Firebase [NO LCD] (alias: testfirebase)\n"
     "  SYSTEM & QUEUES:\n"
     "    all          : ESP32 Task Manager (Core 0/1 tasks, heap RAM, stack, ROM)\n"
@@ -2006,7 +1986,7 @@ bool runBuzzerTest(bool restoreLcd) {
   return true;
 }
 
-// Tests 60-LED WS2812B Strip (colors + 4 shelf zones) with LCD indicator feedback
+// Tests 30-LED WS2812B Strip (colors + 2 shelf zones) with LCD indicator feedback
 bool runStripTest(bool restoreLcd) {
   struct TestColor {
     const char* name;
@@ -2022,13 +2002,13 @@ bool runStripTest(bool restoreLcd) {
   };
 
   Serial.println(F("---------------------------------------------------"));
-  Serial.print(F("[TEST-STRIP] Running 60-LED WS2812B strip test on GPIO "));
+  Serial.print(F("[TEST-STRIP] Running 30-LED WS2812B strip test on GPIO "));
   Serial.print(LED_STRIP_PIN);
   Serial.println(F(" (Brightness: 60/255)..."));
-  showMessage("Testing Hardware", "LED Strip (60)  ");
+  showMessage("Testing Hardware", "LED Strip (30)  ");
 
   for (size_t c = 0; c < sizeof(colors) / sizeof(colors[0]); c++) {
-    Serial.print(F("             -> Filling all 60 LEDs: "));
+    Serial.print(F("             -> Filling all 30 LEDs: "));
     Serial.println(colors[c].name);
     uint32_t col = stripColor(colors[c].r, colors[c].g, colors[c].b);
     for (uint16_t i = 0; i < NUM_LEDS; i++) {
@@ -2055,7 +2035,7 @@ bool runStripTest(bool restoreLcd) {
   }
 
   clearLedStrip();
-  Serial.println(F("[TEST-STRIP] WS2812B 60-LED strip test PASS (strip cleared)."));
+  Serial.println(F("[TEST-STRIP] WS2812B 30-LED strip test PASS (strip cleared)."));
   Serial.println(F("---------------------------------------------------"));
   if (restoreLcd) {
     restoreLcdAfterTest();
@@ -2346,7 +2326,7 @@ bool runAllComponentsTest(String& summaryOut) {
   Serial.print(F("  1. Green LED (GPIO 25)      : ")); Serial.println(greenOk  ? F("PASS") : F("FAIL"));
   Serial.print(F("  2. Red LED (GPIO 26)        : ")); Serial.println(redOk    ? F("PASS") : F("FAIL"));
   Serial.print(F("  3. Active Buzzer (GPIO 27)  : ")); Serial.println(buzzerOk ? F("PASS") : F("FAIL"));
-  Serial.print(F("  4. WS2812B Strip (60 LEDs)  : ")); Serial.println(stripOk  ? F("PASS") : F("FAIL"));
+  Serial.print(F("  4. WS2812B Strip (30 LEDs)  : ")); Serial.println(stripOk  ? F("PASS") : F("FAIL"));
   Serial.print(F("  5. 16x2 I2C LCD (SDA21/22)  : ")); Serial.println(lcdOk    ? F("PASS") : F("FAIL"));
   Serial.print(F("  6. RC522 RFID Reader (SPI)  : ")); Serial.println(rfidOk   ? F("PASS") : F("FAIL"));
   Serial.print(F("  7. Serial Monitor (115200)  : ")); Serial.println(serialOk ? F("PASS") : F("FAIL"));
@@ -2797,15 +2777,15 @@ String jsonEscape(const char* src) {
 }
 
 const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ShelfSense Live Dashboard</title>
-<style>:root{--bg:#060913;--card:rgba(15,23,42,.86);--border:rgba(148,163,184,.14);--text:#f1f5f9;--muted:#94a3b8;--accent:#6366f1;--cyan:#06b6d4;--ok:#10b981;--warn:#f59e0b;--err:#ef4444}*{box-sizing:border-box;margin:0;padding:0}body{background:radial-gradient(circle at 15% 0%,#1e1b4b 0%,#060913 55%,#020617 100%);color:var(--text);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;min-height:100vh;padding:18px}.wrap{max-width:1280px;margin:0 auto}.topbar{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;background:var(--card);border:1px solid var(--border);border-radius:18px;padding:16px 20px;margin-bottom:18px;backdrop-filter:blur(16px)}.brand{display:flex;align-items:center;gap:12px}.logo{width:42px;height:42px;border-radius:12px;background:linear-gradient(135deg,var(--accent),var(--cyan));display:flex;align-items:center;justify-content:center;font-weight:800;font-size:1.1rem;box-shadow:0 8px 20px -4px rgba(99,102,241,.5)}.brand h1{font-size:1.25rem;font-weight:800;letter-spacing:-.3px}.brand small{color:var(--muted);font-size:.78rem;display:block}.pills{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.pill{padding:6px 12px;border-radius:999px;font-size:.76rem;font-weight:700;border:1px solid var(--border);background:rgba(255,255,255,.04);display:inline-flex;align-items:center;gap:6px}.dot{width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 8px var(--ok)}.dot.off{background:var(--err);box-shadow:0 0 8px var(--err)}.dot.warn{background:var(--warn);box-shadow:0 0 8px var(--warn)}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:16px;margin-bottom:18px}.card{background:var(--card);border:1px solid var(--border);border-radius:18px;padding:18px;backdrop-filter:blur(16px)}.card h2{font-size:.82rem;text-transform:uppercase;letter-spacing:.9px;color:var(--muted);margin-bottom:14px;display:flex;justify-content:space-between;align-items:center}.lcd-box{background:linear-gradient(180deg,#0f3b24 0%,#082817 100%);border:3px solid #1e293b;border-radius:12px;padding:14px 16px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:#86efac;text-shadow:0 0 8px rgba(134,239,172,.45);box-shadow:inset 0 2px 12px rgba(0,0,0,.6)}.lcd-box.dim{opacity:.45;filter:grayscale(.4)}.lcd-line{font-size:1.05rem;line-height:1.5;min-height:1.5em;white-space:pre;overflow:hidden;text-overflow:ellipsis}.kv{display:flex;justify-content:space-between;padding:7px 0;border-bottom:1px solid rgba(148,163,184,.08);font-size:.86rem}.kv:last-child{border-bottom:none}.kv span:first-child{color:var(--muted)}.kv span:last-child{font-weight:600;text-align:right}.badge{padding:2px 9px;border-radius:999px;font-size:.72rem;font-weight:700}.b-ok{background:rgba(16,185,129,.16);color:#34d399;border:1px solid rgba(16,185,129,.35)}.b-err{background:rgba(239,68,68,.16);color:#f87171;border:1px solid rgba(239,68,68,.35)}.b-warn{background:rgba(245,158,11,.16);color:#fbbf24;border:1px solid rgba(245,158,11,.35)}.b-info{background:rgba(99,102,241,.18);color:#a5b4fc;border:1px solid rgba(99,102,241,.35)}.zones{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:10px}.zone{padding:10px 6px;border-radius:10px;text-align:center;font-size:.75rem;border:1px solid var(--border);background:rgba(255,255,255,.03)}.zone.active{background:rgba(16,185,129,.22);border-color:#10b981;color:#6ee7b7;box-shadow:0 0 16px rgba(16,185,129,.35)}.logs-card{background:var(--card);border:1px solid var(--border);border-radius:18px;padding:18px}.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-bottom:12px}.filters{display:flex;flex-wrap:wrap;gap:6px}.fbtn{background:rgba(255,255,255,.05);border:1px solid var(--border);color:var(--muted);padding:5px 11px;border-radius:999px;font-size:.75rem;font-weight:700;cursor:pointer}.fbtn.active{background:var(--accent);color:#fff;border-color:var(--accent)}.loglist{max-height:340px;overflow-y:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.8rem;border:1px solid var(--border);border-radius:12px;background:rgba(2,6,23,.7)}.logrow{display:grid;grid-template-columns:72px 74px 78px 1fr;gap:8px;padding:7px 12px;border-bottom:1px solid rgba(148,163,184,.07);align-items:center}.logrow:last-child{border-bottom:none}.ltime{color:#64748b}.lcat{font-weight:700}.ltag{color:var(--cyan)}.lmsg{color:#e2e8f0;word-break:break-word}@media(max-width:640px){.logrow{grid-template-columns:62px 64px 1fr}.ltag{display:none}}</style>
-</head><body><div class="wrap"><div class="topbar"><div class="brand"><div class="logo">SS</div><div><h1>ShelfSense Live Dashboard</h1><small id="subInfo">Connecting to ESP32...</small></div></div><div class="pills"><span class="pill"><span class="dot" id="lanDot"></span><span id="lanTxt">LAN Live</span></span><span class="pill"><span class="dot" id="fbDot"></span><span id="fbTxt">Cloud: --</span></span><span class="pill" id="clockPill">--:--:--</span><span class="pill" id="uptimePill">Uptime: --</span></div></div><div class="grid"><div class="card"><h2>16x2 I2C LCD Live Mirror <span class="badge b-info" id="lcdStateBadge">--</span></h2><div class="lcd-box" id="lcdBox"><div class="lcd-line" id="lcd1">ShelfSense</div><div class="lcd-line" id="lcd2">Loading...</div></div><div style="margin-top:12px"><div class="kv"><span>I2C Bus</span><span id="lcdI2c">--</span></div><div class="kv"><span>Backlight</span><span id="lcdBl">--</span></div></div></div><div class="card"><h2>System &amp; Active Session <span class="badge b-info" id="fsmBadge">--</span></h2><div class="kv"><span>Operating Mode</span><span id="sysMode">--</span></div><div class="kv"><span>Active Student</span><span id="stuName">None</span></div><div class="kv"><span>Student UID</span><span id="stuUid">--</span></div><div class="kv"><span>Login Time</span><span id="stuTime">--</span></div><div class="kv"><span>Book Scan Window</span><span id="sessTimer">--</span></div><div class="kv"><span>Free Heap / CPU</span><span id="memCpu">--</span></div></div><div class="card"><h2>Sensors &amp; Indicators <span class="badge b-ok" id="rfidBadge">--</span></h2><div class="kv"><span>RC522 RFID (SPI)</span><span id="rfidInfo">--</span></div><div class="kv"><span>Last Card UID</span><span id="rfidLastUid">--</span></div><div class="kv"><span>Last RFID Event</span><span id="rfidLastEv">--</span></div><div class="kv"><span>Green LED (G25)</span><span id="gLed">--</span></div><div class="kv"><span>Red LED (G26)</span><span id="rLed">--</span></div><div class="kv"><span>Buzzer (G27)</span><span id="buz">--</span></div><div class="kv"><span>Limit Switches</span><span id="swSum">--</span></div></div><div class="card"><h2>WS2812B Strip &amp; Storage <span class="badge b-info" id="stripBadge">60 LEDs</span></h2><div class="zones" id="zonesBox"><div class="zone" id="z0">Zone 1<br>S1 R1 (0-14)</div><div class="zone" id="z1">Zone 2<br>S1 R2 (15-29)</div><div class="zone" id="z2">Zone 3<br>S2 R1 (30-44)</div><div class="zone" id="z3">Zone 4<br>S2 R2 (45-59)</div></div><div style="margin-top:12px"><div class="kv"><span>Wi-Fi SSID / RSSI</span><span id="wifiInfo">--</span></div><div class="kv"><span>Students / Books / Switches</span><span id="romCounts">--</span></div><div class="kv"><span>Offline Logs / Queues</span><span id="qCounts">--</span></div></div></div></div><div class="logs-card"><div class="toolbar"><div class="filters"><button class="fbtn active" onclick="setFilter('ALL',this)">ALL</button><button class="fbtn" onclick="setFilter('RFID',this)">RFID</button><button class="fbtn" onclick="setFilter('SENSOR',this)">SWITCHES</button><button class="fbtn" onclick="setFilter('SYSTEM',this)">SYSTEM</button><button class="fbtn" onclick="setFilter('CLOUD',this)">CLOUD</button><button class="fbtn" onclick="setFilter('COMMAND',this)">COMMANDS</button><button class="fbtn" onclick="setFilter('ERROR',this)">ERRORS</button></div><span style="color:var(--muted);font-size:.78rem" id="logMeta">Auto-refresh: 1.5s</span></div><div class="loglist" id="logList"><div class="logrow"><span class="lmsg">Waiting for telemetry...</span></div></div></div></div>
+<style>:root{--bg:#060913;--card:rgba(15,23,42,.86);--border:rgba(148,163,184,.14);--text:#f1f5f9;--muted:#94a3b8;--accent:#6366f1;--cyan:#06b6d4;--ok:#10b981;--warn:#f59e0b;--err:#ef4444}*{box-sizing:border-box;margin:0;padding:0}body{background:radial-gradient(circle at 15% 0%,#1e1b4b 0%,#060913 55%,#020617 100%);color:var(--text);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;min-height:100vh;padding:18px}.wrap{max-width:1280px;margin:0 auto}.topbar{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;background:var(--card);border:1px solid var(--border);border-radius:18px;padding:16px 20px;margin-bottom:18px;backdrop-filter:blur(16px)}.brand{display:flex;align-items:center;gap:12px}.logo{width:42px;height:42px;border-radius:12px;background:linear-gradient(135deg,var(--accent),var(--cyan));display:flex;align-items:center;justify-content:center;font-weight:800;font-size:1.1rem;box-shadow:0 8px 20px -4px rgba(99,102,241,.5)}.brand h1{font-size:1.25rem;font-weight:800;letter-spacing:-.3px}.brand small{color:var(--muted);font-size:.78rem;display:block}.pills{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.pill{padding:6px 12px;border-radius:999px;font-size:.76rem;font-weight:700;border:1px solid var(--border);background:rgba(255,255,255,.04);display:inline-flex;align-items:center;gap:6px}.dot{width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 8px var(--ok)}.dot.off{background:var(--err);box-shadow:0 0 8px var(--err)}.dot.warn{background:var(--warn);box-shadow:0 0 8px var(--warn)}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:16px;margin-bottom:18px}.card{background:var(--card);border:1px solid var(--border);border-radius:18px;padding:18px;backdrop-filter:blur(16px)}.card h2{font-size:.82rem;text-transform:uppercase;letter-spacing:.9px;color:var(--muted);margin-bottom:14px;display:flex;justify-content:space-between;align-items:center}.lcd-box{background:linear-gradient(180deg,#0f3b24 0%,#082817 100%);border:3px solid #1e293b;border-radius:12px;padding:14px 16px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:#86efac;text-shadow:0 0 8px rgba(134,239,172,.45);box-shadow:inset 0 2px 12px rgba(0,0,0,.6)}.lcd-box.dim{opacity:.45;filter:grayscale(.4)}.lcd-line{font-size:1.05rem;line-height:1.5;min-height:1.5em;white-space:pre;overflow:hidden;text-overflow:ellipsis}.kv{display:flex;justify-content:space-between;padding:7px 0;border-bottom:1px solid rgba(148,163,184,.08);font-size:.86rem}.kv:last-child{border-bottom:none}.kv span:first-child{color:var(--muted)}.kv span:last-child{font-weight:600;text-align:right}.badge{padding:2px 9px;border-radius:999px;font-size:.72rem;font-weight:700}.b-ok{background:rgba(16,185,129,.16);color:#34d399;border:1px solid rgba(16,185,129,.35)}.b-err{background:rgba(239,68,68,.16);color:#f87171;border:1px solid rgba(239,68,68,.35)}.b-warn{background:rgba(245,158,11,.16);color:#fbbf24;border:1px solid rgba(245,158,11,.35)}.b-info{background:rgba(99,102,241,.18);color:#a5b4fc;border:1px solid rgba(99,102,241,.35)}.zones{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:10px}.zone{padding:10px 6px;border-radius:10px;text-align:center;font-size:.75rem;border:1px solid var(--border);background:rgba(255,255,255,.03)}.zone.active{background:rgba(16,185,129,.22);border-color:#10b981;color:#6ee7b7;box-shadow:0 0 16px rgba(16,185,129,.35)}.logs-card{background:var(--card);border:1px solid var(--border);border-radius:18px;padding:18px}.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-bottom:12px}.filters{display:flex;flex-wrap:wrap;gap:6px}.fbtn{background:rgba(255,255,255,.05);border:1px solid var(--border);color:var(--muted);padding:5px 11px;border-radius:999px;font-size:.75rem;font-weight:700;cursor:pointer}.fbtn.active{background:var(--accent);color:#fff;border-color:var(--accent)}.loglist{max-height:340px;overflow-y:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.8rem;border:1px solid var(--border);border-radius:12px;background:rgba(2,6,23,.7)}.logrow{display:grid;grid-template-columns:72px 74px 78px 1fr;gap:8px;padding:7px 12px;border-bottom:1px solid rgba(148,163,184,.07);align-items:center}.logrow:last-child{border-bottom:none}.ltime{color:#64748b}.lcat{font-weight:700}.ltag{color:var(--cyan)}.lmsg{color:#e2e8f0;word-break:break-word}@media(max-width:640px){.logrow{grid-template-columns:62px 64px 1fr}.ltag{display:none}}</style>
+</head><body><div class="wrap"><div class="topbar"><div class="brand"><div class="logo">SS</div><div><h1>ShelfSense Live Dashboard</h1><small id="subInfo">Connecting to ESP32...</small></div></div><div class="pills"><span class="pill"><span class="dot" id="lanDot"></span><span id="lanTxt">LAN Live</span></span><span class="pill"><span class="dot" id="fbDot"></span><span id="fbTxt">Cloud: --</span></span><span class="pill" id="clockPill">--:--:--</span><span class="pill" id="uptimePill">Uptime: --</span></div></div><div class="grid"><div class="card"><h2>16x2 I2C LCD Live Mirror <span class="badge b-info" id="lcdStateBadge">--</span></h2><div class="lcd-box" id="lcdBox"><div class="lcd-line" id="lcd1">ShelfSense</div><div class="lcd-line" id="lcd2">Loading...</div></div><div style="margin-top:12px"><div class="kv"><span>I2C Bus</span><span id="lcdI2c">--</span></div><div class="kv"><span>Backlight</span><span id="lcdBl">--</span></div></div></div><div class="card"><h2>System &amp; Active Session <span class="badge b-info" id="fsmBadge">--</span></h2><div class="kv"><span>Operating Mode</span><span id="sysMode">--</span></div><div class="kv"><span>Active Student</span><span id="stuName">None</span></div><div class="kv"><span>Student UID</span><span id="stuUid">--</span></div><div class="kv"><span>Login Time</span><span id="stuTime">--</span></div><div class="kv"><span>Book Scan Window</span><span id="sessTimer">--</span></div><div class="kv"><span>Free Heap / CPU</span><span id="memCpu">--</span></div></div><div class="card"><h2>Sensors &amp; Indicators <span class="badge b-ok" id="rfidBadge">--</span></h2><div class="kv"><span>RC522 RFID (SPI)</span><span id="rfidInfo">--</span></div><div class="kv"><span>Last Card UID</span><span id="rfidLastUid">--</span></div><div class="kv"><span>Last RFID Event</span><span id="rfidLastEv">--</span></div><div class="kv"><span>Green LED (G25)</span><span id="gLed">--</span></div><div class="kv"><span>Red LED (G26)</span><span id="rLed">--</span></div><div class="kv"><span>Buzzer (G27)</span><span id="buz">--</span></div><div class="kv"><span>Limit Switches</span><span id="swSum">--</span></div></div><div class="card"><h2>WS2812B Strip &amp; Storage <span class="badge b-info" id="stripBadge">30 LEDs</span></h2><div class="zones" id="zonesBox"><div class="zone" id="z0">Zone 1<br>S1 R1 (0-14)</div><div class="zone" id="z1">Zone 2<br>S1 R2 (15-29)</div></div><div style="margin-top:12px"><div class="kv"><span>Wi-Fi SSID / RSSI</span><span id="wifiInfo">--</span></div><div class="kv"><span>Students / Books / Switches</span><span id="romCounts">--</span></div><div class="kv"><span>Offline Logs / Queues</span><span id="qCounts">--</span></div></div></div></div><div class="logs-card"><div class="toolbar"><div class="filters"><button class="fbtn active" onclick="setFilter('ALL',this)">ALL</button><button class="fbtn" onclick="setFilter('RFID',this)">RFID</button><button class="fbtn" onclick="setFilter('SENSOR',this)">SWITCHES</button><button class="fbtn" onclick="setFilter('SYSTEM',this)">SYSTEM</button><button class="fbtn" onclick="setFilter('CLOUD',this)">CLOUD</button><button class="fbtn" onclick="setFilter('COMMAND',this)">COMMANDS</button><button class="fbtn" onclick="setFilter('ERROR',this)">ERRORS</button></div><span style="color:var(--muted);font-size:.78rem" id="logMeta">Auto-refresh: 1.5s</span></div><div class="loglist" id="logList"><div class="logrow"><span class="lmsg">Waiting for telemetry...</span></div></div></div></div>
 <script>
 let curFilter='ALL', lastData=null;function setFilter(f,btn){curFilter=f;document.querySelectorAll('.fbtn').forEach(b=>b.classList.remove('active'));btn.classList.add('active');if(lastData) renderLogs(lastData.logs);}
 function fmtUp(ms){let s=Math.floor(ms/1000),d=Math.floor(s/86400);s%=86400;let h=Math.floor(s/3600);s%=3600;let m=Math.floor(s/60);s%=60;return (d?d+'d ':'')+String(h).padStart(2,'0')+'h '+String(m).padStart(2,'0')+'m '+String(s).padStart(2,'0')+'s';}
 function esc(t){return String(t||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
 function renderLogs(logs){const box=document.getElementById('logList');const filtered=(logs||[]).filter(l=>curFilter==='ALL'||l.cat===curFilter);if(!filtered.length){box.innerHTML='<div class="logrow"><span class="lmsg">No logs in this category yet.</span></div>';return;}
 box.innerHTML=filtered.map(l=>{let c=l.cat==='ERROR'?'#f87171':(l.cat==='RFID'?'#34d399':(l.cat==='SENSOR'?'#22d3ee':(l.cat==='COMMAND'?'#fbbf24':'#a5b4fc')));return `<div class="logrow"><span class="ltime">${esc(l.time)}</span><span class="lcat" style="color:${c}">${esc(l.cat)}</span><span class="ltag">${esc(l.tag)}</span><span class="lmsg">${esc(l.msg)}</span></div>`;}).join('');}
-async function poll(){try{const r=await fetch('/api/status',{cache:'no-store'});const d=await r.json();lastData=d;document.getElementById('lanDot').className='dot';document.getElementById('lanTxt').textContent='LAN Live :'+d.system.port;document.getElementById('subInfo').textContent=`${d.network.ip} • ${d.network.mac} • ${d.system.ntpSynced?'IST Time':'Uptime Clock'}`;document.getElementById('clockPill').textContent=d.system.time;document.getElementById('uptimePill').textContent='Up: '+fmtUp(d.system.uptimeMs);const fbOn=d.network.firebaseReady;document.getElementById('fbDot').className='dot '+(fbOn?'':'warn');document.getElementById('fbTxt').textContent=fbOn?'Cloud: Online':'Cloud: Offline (Local Mode)';document.getElementById('lcd1').textContent=d.lcd.line1||' ';document.getElementById('lcd2').textContent=d.lcd.line2||' ';document.getElementById('lcdBox').className='lcd-box'+(d.lcd.backlight?'':' dim');document.getElementById('lcdI2c').textContent=d.lcd.i2cOk?('OK @ '+d.lcd.i2cAddr):'NOT FOUND';document.getElementById('lcdBl').textContent=d.lcd.backlight?'ON':'OFF (Auto-dimmed)';document.getElementById('lcdStateBadge').textContent=d.lcd.i2cOk?'I2C OK':'I2C ERR';document.getElementById('fsmBadge').textContent=d.system.state;document.getElementById('sysMode').textContent=d.system.restMode?'REST MODE':'NORMAL STANDBY';document.getElementById('stuName').textContent=d.session.active?d.session.studentName:'None';document.getElementById('stuUid').textContent=d.session.active?d.session.studentUID:'--';document.getElementById('stuTime').textContent=d.session.active?d.session.loginTime:'--';document.getElementById('sessTimer').textContent=d.session.active?(d.session.timeoutRemainSec+'s left'):'--';document.getElementById('memCpu').textContent=Math.round(d.system.freeHeap/1024)+' KB / '+d.system.cpuMhz+' MHz';const rf=d.sensors.rfid;document.getElementById('rfidBadge').className='badge '+(rf.online?'b-ok':'b-err');document.getElementById('rfidBadge').textContent=rf.online?'ONLINE':'OFFLINE';document.getElementById('rfidInfo').textContent=`Ver ${rf.versionHex} • Ant ${rf.antennaOn?'ON':'OFF'}`;document.getElementById('rfidLastUid').textContent=rf.lastUid;document.getElementById('rfidLastEv').textContent=rf.lastEvent;document.getElementById('gLed').textContent=d.sensors.greenLed.state?'HIGH (ON)':'LOW (OFF)';document.getElementById('rLed').textContent=d.sensors.redLed.state?'HIGH (ON)':'LOW (OFF)';document.getElementById('buz').textContent=d.sensors.buzzer.state?'ACTIVE':'IDLE';const sws=d.sensors.switches||[];document.getElementById('swSum').textContent=sws.map(s=>`#${s.id}(S${s.shelf}R${s.rack}:${s.present?'IN':'OUT'})`).join(' ');const az=d.sensors.strip.activeZone;document.getElementById('stripBadge').textContent=az>=0?('Zone '+(az+1)+' Lit'):'Idle (60 LEDs)';for(let i=0;i<4;i++){document.getElementById('z'+i).className='zone'+(i===az?' active':'');}
+async function poll(){try{const r=await fetch('/api/status',{cache:'no-store'});const d=await r.json();lastData=d;document.getElementById('lanDot').className='dot';document.getElementById('lanTxt').textContent='LAN Live :'+d.system.port;document.getElementById('subInfo').textContent=`${d.network.ip} • ${d.network.mac} • ${d.system.ntpSynced?'IST Time':'Uptime Clock'}`;document.getElementById('clockPill').textContent=d.system.time;document.getElementById('uptimePill').textContent='Up: '+fmtUp(d.system.uptimeMs);const fbOn=d.network.firebaseReady;document.getElementById('fbDot').className='dot '+(fbOn?'':'warn');document.getElementById('fbTxt').textContent=fbOn?'Cloud: Online':'Cloud: Offline (Local Mode)';document.getElementById('lcd1').textContent=d.lcd.line1||' ';document.getElementById('lcd2').textContent=d.lcd.line2||' ';document.getElementById('lcdBox').className='lcd-box'+(d.lcd.backlight?'':' dim');document.getElementById('lcdI2c').textContent=d.lcd.i2cOk?('OK @ '+d.lcd.i2cAddr):'NOT FOUND';document.getElementById('lcdBl').textContent=d.lcd.backlight?'ON':'OFF (Auto-dimmed)';document.getElementById('lcdStateBadge').textContent=d.lcd.i2cOk?'I2C OK':'I2C ERR';document.getElementById('fsmBadge').textContent=d.system.state;document.getElementById('sysMode').textContent=d.system.restMode?'REST MODE':'NORMAL STANDBY';document.getElementById('stuName').textContent=d.session.active?d.session.studentName:'None';document.getElementById('stuUid').textContent=d.session.active?d.session.studentUID:'--';document.getElementById('stuTime').textContent=d.session.active?d.session.loginTime:'--';document.getElementById('sessTimer').textContent=d.session.active?(d.session.timeoutRemainSec+'s left'):'--';document.getElementById('memCpu').textContent=Math.round(d.system.freeHeap/1024)+' KB / '+d.system.cpuMhz+' MHz';const rf=d.sensors.rfid;document.getElementById('rfidBadge').className='badge '+(rf.online?'b-ok':'b-err');document.getElementById('rfidBadge').textContent=rf.online?'ONLINE':'OFFLINE';document.getElementById('rfidInfo').textContent=`Ver ${rf.versionHex} • Ant ${rf.antennaOn?'ON':'OFF'}`;document.getElementById('rfidLastUid').textContent=rf.lastUid;document.getElementById('rfidLastEv').textContent=rf.lastEvent;document.getElementById('gLed').textContent=d.sensors.greenLed.state?'HIGH (ON)':'LOW (OFF)';document.getElementById('rLed').textContent=d.sensors.redLed.state?'HIGH (ON)':'LOW (OFF)';document.getElementById('buz').textContent=d.sensors.buzzer.state?'ACTIVE':'IDLE';const sws=d.sensors.switches||[];document.getElementById('swSum').textContent=sws.map(s=>`#${s.id}(S${s.shelf}R${s.rack}:${s.present?'IN':'OUT'})`).join(' ');const az=d.sensors.strip.activeZone;document.getElementById('stripBadge').textContent=az>=0?('Zone '+(az+1)+' Lit'):'Idle (30 LEDs)';for(let i=0;i<2;i++){document.getElementById('z'+i).className='zone'+(i===az?' active':'');}
 document.getElementById('wifiInfo').textContent=`${d.network.ssid} (${d.network.rssi} dBm)`;document.getElementById('romCounts').textContent=`${d.storage.studentsCount}S / ${d.storage.booksCount}B / ${d.storage.switchesCount}SW`;document.getElementById('qCounts').textContent=`${d.storage.offlineLogsCount} ROM / Q:${d.storage.fsQueue}+${d.storage.cmdQueue}`;renderLogs(d.logs);}catch(e){document.getElementById('lanDot').className='dot off';document.getElementById('lanTxt').textContent='Reconnecting...';}}
 poll();setInterval(poll,1500);
 </script>
@@ -5330,7 +5310,7 @@ void handleBookScan(const char* uid) {
       }
 
       if (wrongShelfAlertActive) {
-        // Non-blocking full alert: pulse Buzzer + Red LED + all-60-LED red blink
+        // Non-blocking full alert: pulse Buzzer + Red LED + all-30-LED red blink
         unsigned long phaseDurMs = wrongAlertPhaseOn ? WRONG_SHELF_ALERT_ON_MS : WRONG_SHELF_ALERT_OFF_MS;
         if (nowMs - wrongAlertPhaseChangeMs >= phaseDurMs) {
           wrongAlertPhaseOn = !wrongAlertPhaseOn;
@@ -5890,7 +5870,7 @@ void runHardwareDiagnostics() {
 
   logSuccess(F("Buzzer and Dual-LED hardware diagnostic test passed"));
 
-  // 3b. Initialize WS2812B 60-LED Strip & Run Quick Startup Sweep
+  // 3b. Initialize WS2812B 30-LED Strip & Run Quick Startup Sweep
   Serial.print(F("[BOOT]     Initializing WS2812B LED Strip (GPIO "));
   Serial.print(LED_STRIP_PIN);
   Serial.print(F(", "));
@@ -5903,7 +5883,7 @@ void runHardwareDiagnostics() {
   strip.setBrightness(255); // Full 8-bit resolution; bright colors capped in stripColor() to LED_STRIP_BRIGHTNESS
   clearLedStrip();
 
-  // Quick non-glaring startup sweep across all 60 LEDs
+  // Quick non-glaring startup sweep across all 30 LEDs
   uint32_t sweepColor = stripColor(0, 200, 120);
   for (uint16_t i = 0; i < NUM_LEDS; i++) {
     strip.clear();
@@ -5912,9 +5892,9 @@ void runHardwareDiagnostics() {
     delay(12);
   }
   clearLedStrip();
-  logSuccess(F("WS2812B 60-LED strip startup sweep complete (strip cleared)"));
+  logSuccess(F("WS2812B 30-LED strip startup sweep complete (strip cleared)"));
 
-  // 3c. Initialize Book-Presence Limit Switches (4 slots = 8 series lever switches, INPUT_PULLUP) & Map ROM Books
+  // 3c. Initialize Book-Presence Limit Switches (6 slots = 12 series lever switches, INPUT_PULLUP) & Map ROM Books
   initLimitSwitches();
 
   // 4. Print Database Configuration Summary
@@ -6039,7 +6019,7 @@ void setup() {
   Serial.println(F("           - 'testled'      : Test Green & Red indicator LEDs [LCD ON]"));
   Serial.println(F("           - 'testgreen'    : Test Green LED only (or 'testled green') [LCD ON]"));
   Serial.println(F("           - 'testred'      : Test Red LED only (or 'testled red') [LCD ON]"));
-  Serial.println(F("           - 'teststrip'    : Test 60-LED WS2812B strip & zones [LCD ON]"));
+  Serial.println(F("           - 'teststrip'    : Test 30-LED WS2812B strip & zones [LCD ON]"));
   Serial.println(F("           - 'testbuzzer'   : Test Active Buzzer [LCD ON]"));
   Serial.println(F("           - 'testlcd'      : Test I2C LCD hardware & backlight [NO LCD]"));
   Serial.println(F("           - 'testserial'   : Test USB Serial UART link [NO LCD]"));
@@ -6292,8 +6272,8 @@ void checkSerialCommands() {
           execStatus = ok ? "COMPLETED" : "FAILED";
         } else if (normCmd == "teststrip") {
           bool ok = runStripTest(true);
-          actionSummary = "Executed calibrated 60-LED WS2812B strip color & 4-zone shelf test with live status displayed on LCD.";
-          serialOutput = "[TEST-STRIP] Tested 60-LED WS2812B strip (Red 75%, Green, Blue, White + 4 shelf zones) with LCD feedback: " + String(ok ? "PASS" : "FAIL") + ".";
+          actionSummary = "Executed calibrated 30-LED WS2812B strip color & 2-zone shelf test with live status displayed on LCD.";
+          serialOutput = "[TEST-STRIP] Tested 30-LED WS2812B strip (Red 75%, Green, Blue, White + 2 shelf zones) with LCD feedback: " + String(ok ? "PASS" : "FAIL") + ".";
           execStatus = ok ? "COMPLETED" : "FAILED";
         } else if (normCmd == "testbuzzer") {
           bool ok = runBuzzerTest(true);
