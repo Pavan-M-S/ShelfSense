@@ -37,16 +37,18 @@
  *   Green LED  | Anode (+) [Long leg] | GPIO 25    | YES           | Configurable (GREEN_LED_PIN)
  *              | Cathode (-)          | GND        | No (Fixed)    | Connect with 220Ω resistor
  * 
- * 4. WS2812B ADDRESSABLE LED STRIP (30 LEDs, Adafruit_NeoPixel)
+ * 4. WS2812B ADDRESSABLE LED STRIPS (2 Separate 15-LED Strips = 30 LEDs, Adafruit_NeoPixel)
  * -----------------------------------------------------------------------------------------
- *   Strip Pin  | ESP32 / Power        | Configurable? | Notes
- *  ------------+----------------------+---------------+----------------------------------
- *   DIN (Data) | GPIO 13              | YES           | Configurable (LED_STRIP_PIN); 330-470Ω resistor
- *   5V (VCC)   | External 5V / MB102  | No (Power)    | Brightness capped at 60/255 for MB102
- *   GND        | Common GND           | No (Fixed)    | Must share common GND with ESP32
- *   * Cut 60-LED strip once after LED 15 to get 2 x 15-LED pieces (keep LEDs 30-59 as spare; DOUT->DIN):
- *       Zone 0 (LEDs  0-14): Shelf 1, Rack 1 (Bottom)
- *       Zone 1 (LEDs 15-29): Shelf 1, Rack 2 (Top)
+ *   Strip / Pin     | ESP32 / Power        | Configurable? | Notes
+ *  -----------------+----------------------+---------------+----------------------------------
+ *   Rack 1 DIN      | GPIO 13              | YES           | LED_STRIP_R1_PIN (15 LEDs); 330-470Ω resistor
+ *   Rack 2 DIN      | GPIO 2               | YES           | LED_STRIP_R2_PIN (15 LEDs); 330-470Ω resistor*
+ *   5V (VCC) Both   | External 5V / MB102  | No (Power)    | Brightness capped at 60/255 for MB102
+ *   GND Both        | Common GND           | No (Fixed)    | Must share common GND with ESP32
+ *   * Cut 60-LED strip once after LED 15 into 2 independent 15-LED strips (no DOUT->DIN jumper):
+ *       Rack 1 / Zone 0 (GPIO 13, logical LEDs  0-14): Shelf 1, Rack 1 (Bottom)
+ *       Rack 2 / Zone 1 (GPIO  2, logical LEDs 15-29): Shelf 1, Rack 2 (Top)
+ *     (*GPIO 2 is the onboard LED strapping pin; keep un-pulled-HIGH during flashing, or unplug DIN if upload fails.)
  *     Per-rack 3-LED book slots: [1 margin] [Slot1: +1..3] [2 gap] [Slot2: +6..8] [2 gap] [Slot3: +11..13] [1 margin]
  * 
  * 4b. BOOK PRESENCE LIMIT SWITCHES (Hardcoded in src/main.cpp — 6 Slots = 12 Switches, Series AND)
@@ -205,9 +207,12 @@ inline esp_err_t esp_task_wdt_init(uint32_t timeout_sec, bool panic) {
 #define RED_LED_PIN           26      // Error / Alert Red LED pin (220Ω resistor)
 #define GREEN_LED_PIN         25      // Success / Location Green LED pin (220Ω resistor)
 
-// WS2812B Addressable LED Strip Configuration (30 LEDs = 2 x 15-LED racks)
-#define LED_STRIP_PIN         13      // Data In (DIN) pin for WS2812B LED strip
-#define NUM_LEDS              30      // Total LEDs on strip (indices 0-29; cut 60-LED strip after LED 15)
+// WS2812B Addressable LED Strips (2 separate 15-LED strips = 30 LEDs, NO DOUT->DIN daisy-chain)
+#define LED_STRIP_R1_PIN      13      // Rack 1 (Bottom, Zone 0, logical LEDs  0-14) Data In pin
+#define LED_STRIP_R2_PIN      2       // Rack 2 (Top,    Zone 1, logical LEDs 15-29) Data In pin (330-470Ω resistor)
+#define LED_STRIP_PIN         LED_STRIP_R1_PIN // Alias for Rack 1 strip pin
+#define LEDS_PER_RACK         15      // 15 LEDs on Rack 1 strip + 15 LEDs on Rack 2 strip
+#define NUM_LEDS              (LEDS_PER_RACK * 2) // 30 LEDs total across both independent strips
 #define LED_STRIP_BRIGHTNESS  60      // Safe brightness cap (0-255) for MB102 breadboard power supply
 // Hardcoded Limit Switch GPIOs, LED Zones & book-id Mapping (6 slots x 2-in-series AND logic, C+NO only)
 #define LIMIT_SW_1_PIN        32      // SW1 -> Shelf 1, Rack 1 (Bottom), Slot 1 (INPUT_PULLUP)
@@ -334,8 +339,9 @@ MFRC522 mfrc522(SS_PIN, RST_PIN);
 // LiquidCrystal_I2C instance communicating over standard I2C (SDA=21, SCL=22)
 LiquidCrystal_I2C lcd(LCD_I2C_ADDR, LCD_COLUMNS, LCD_ROWS);
 
-// Adafruit_NeoPixel instance for 30-LED WS2812B shelf guidance strip (GPIO 13)
-Adafruit_NeoPixel strip(NUM_LEDS, LED_STRIP_PIN, NEO_GRB + NEO_KHZ800);
+// Two independent Adafruit_NeoPixel strips: Rack 1 (GPIO 13, 15 LEDs) & Rack 2 (GPIO 2, 15 LEDs)
+Adafruit_NeoPixel stripR1(LEDS_PER_RACK, LED_STRIP_R1_PIN, NEO_GRB + NEO_KHZ800);
+Adafruit_NeoPixel stripR2(LEDS_PER_RACK, LED_STRIP_R2_PIN, NEO_GRB + NEO_KHZ800);
 
 // Mobizt Firebase Data Objects (Dedicated to Core 0 background Firestore worker)
 FirebaseData fbdo;     // Core 0: Background Firestore worker (15s auto-sync, log queue, offline flush)
@@ -1661,20 +1667,39 @@ void showMessageWithScroll(const char* line1, const char* line2 = "", int defaul
 // WS2812B LED STRIP HELPERS
 // =========================================================================================
 
+// Low-level dual-strip wrappers keeping logical indices 0..14 (Rack 1) and 15..29 (Rack 2)
+static inline void stripClearBuffers() {
+  stripR1.clear();
+  stripR2.clear();
+}
+
+static inline void stripSetPixel(uint16_t idx, uint32_t col) {
+  if (idx < LEDS_PER_RACK) {
+    stripR1.setPixelColor(idx, col);
+  } else if (idx < NUM_LEDS) {
+    stripR2.setPixelColor(idx - LEDS_PER_RACK, col);
+  }
+}
+
+static inline void stripShowAll() {
+  stripR1.show();
+  stripR2.show();
+}
+
 // Software brightness scaling (full 8-bit NeoPixel driver resolution for smooth faint gradients)
 // Scales Red to 75% and caps all channels to LED_STRIP_BRIGHTNESS/255.
 uint32_t stripColor(uint8_t r, uint8_t g, uint8_t b) {
   uint8_t calibratedR = (uint8_t)(((uint32_t)r * 75U * LED_STRIP_BRIGHTNESS) / (100U * 255U));
   uint8_t scaledG     = (uint8_t)(((uint32_t)g * LED_STRIP_BRIGHTNESS) / 255U);
   uint8_t scaledB     = (uint8_t)(((uint32_t)b * LED_STRIP_BRIGHTNESS) / 255U);
-  return strip.Color(calibratedR, scaledG, scaledB);
+  return stripR1.Color(calibratedR, scaledG, scaledB);
 }
 
-// Turns off all 30 LEDs on the WS2812B strip
+// Turns off all 30 LEDs across both independent WS2812B strips (Rack 1 & Rack 2)
 void clearLedStrip() {
   activeLedZone = -1;
-  strip.clear();
-  strip.show();
+  stripClearBuffers();
+  stripShowAll();
 }
 
 // Maps a book's shelf & rack to a configured ShelfZone index
@@ -1711,7 +1736,7 @@ int findShelfZoneIndex(uint8_t shelf, uint8_t rack) {
 // Lights up the specified ShelfZone (startLed..endLed) with the given calibrated color
 void highlightShelfZone(int zoneIndex, uint32_t color, bool clearOthers) {
   if (clearOthers) {
-    strip.clear();
+    stripClearBuffers();
   }
   if (zoneIndex >= 0 && zoneIndex < (int)NUM_SHELF_ZONES) {
     activeLedZone = zoneIndex;
@@ -1719,10 +1744,10 @@ void highlightShelfZone(int zoneIndex, uint32_t color, bool clearOthers) {
     uint16_t endIdx   = shelfZones[zoneIndex].endLed;
     if (endIdx >= NUM_LEDS) endIdx = NUM_LEDS - 1;
     for (uint16_t i = startIdx; i <= endIdx; i++) {
-      strip.setPixelColor(i, color);
+      stripSetPixel(i, color);
     }
   }
-  strip.show();
+  stripShowAll();
 }
 
 // Returns relative LED start offset inside a 15-LED rack piece for book slot (1..3), or -1 if unmapped
@@ -1742,7 +1767,7 @@ static void renderBookSlotWithGradient(int zoneIndex, uint8_t slot, uint32_t boo
     return;
   }
 
-  strip.clear();
+  stripClearBuffers();
   activeLedZone = zoneIndex;
   uint16_t zStart = shelfZones[zoneIndex].startLed;
   uint16_t zEnd   = shelfZones[zoneIndex].endLed;
@@ -1754,7 +1779,7 @@ static void renderBookSlotWithGradient(int zoneIndex, uint8_t slot, uint32_t boo
 
   for (uint16_t i = zStart; i <= zEnd; i++) {
     if (i >= slotStart && i <= slotEnd) {
-      strip.setPixelColor(i, bookColor);
+      stripSetPixel(i, bookColor);
     } else {
       int dist = (i < slotStart) ? (int)(slotStart - i) : (int)(i - slotEnd);
       int base = GRADIENT_WHITE_MAX - (dist - 1) * 2;
@@ -1764,10 +1789,10 @@ static void renderBookSlotWithGradient(int zoneIndex, uint8_t slot, uint32_t boo
       int level = (int)((float)base * wave + 0.5f);
       if (level < 2) level = 2;
       if (level > 24) level = 24;
-      strip.setPixelColor(i, strip.Color((uint8_t)level, (uint8_t)level, (uint8_t)level));
+      stripSetPixel(i, stripR1.Color((uint8_t)level, (uint8_t)level, (uint8_t)level));
     }
   }
-  strip.show();
+  stripShowAll();
 }
 
 // Renders full-strip blinking RED alert when a book is placed on a wrong switch.
@@ -1777,14 +1802,14 @@ static void renderWrongShelfAlertStrip(bool redOn, int targetZoneIndex, uint8_t 
   if (redOn) {
     uint32_t alertRed = stripColor(255, 0, 0);
     for (uint16_t i = 0; i < NUM_LEDS; i++) {
-      strip.setPixelColor(i, alertRed);
+      stripSetPixel(i, alertRed);
     }
     activeLedZone = targetZoneIndex;
-    strip.show();
+    stripShowAll();
     return;
   }
 
-  strip.clear();
+  stripClearBuffers();
   if (targetZoneIndex >= 0 && targetZoneIndex < (int)NUM_SHELF_ZONES) {
     activeLedZone = targetZoneIndex;
     uint16_t zStart = shelfZones[targetZoneIndex].startLed;
@@ -1798,15 +1823,15 @@ static void renderWrongShelfAlertStrip(bool redOn, int targetZoneIndex, uint8_t 
       uint16_t slotEnd   = slotStart + (uint16_t)(BOOK_SLOT_LED_COUNT - 1);
       if (slotEnd > zEnd) slotEnd = zEnd;
       for (uint16_t i = slotStart; i <= slotEnd; i++) {
-        strip.setPixelColor(i, guideGreen);
+        stripSetPixel(i, guideGreen);
       }
     } else {
       for (uint16_t i = zStart; i <= zEnd; i++) {
-        strip.setPixelColor(i, guideGreen);
+        stripSetPixel(i, guideGreen);
       }
     }
   }
-  strip.show();
+  stripShowAll();
 }
 
 // Displays book title + "Shelf:X  Rack:Y" on the 16x2 LCD (scrolls long titles once without lcd.clear glitch)
@@ -2017,19 +2042,21 @@ bool runStripTest(bool restoreLcd) {
   };
 
   Serial.println(F("---------------------------------------------------"));
-  Serial.print(F("[TEST-STRIP] Running 30-LED WS2812B strip test on GPIO "));
-  Serial.print(LED_STRIP_PIN);
-  Serial.println(F(" (Brightness: 60/255)..."));
-  showMessage("Testing Hardware", "LED Strip (30)  ");
+  Serial.print(F("[TEST-STRIP] Running dual 15-LED WS2812B strip test (R1=GPIO "));
+  Serial.print(LED_STRIP_R1_PIN);
+  Serial.print(F(", R2=GPIO "));
+  Serial.print(LED_STRIP_R2_PIN);
+  Serial.println(F(", Brightness: 60/255)..."));
+  showMessage("Testing Hardware", "LED Strips(15x2)");
 
   for (size_t c = 0; c < sizeof(colors) / sizeof(colors[0]); c++) {
     Serial.print(F("             -> Filling all 30 LEDs: "));
     Serial.println(colors[c].name);
     uint32_t col = stripColor(colors[c].r, colors[c].g, colors[c].b);
     for (uint16_t i = 0; i < NUM_LEDS; i++) {
-      strip.setPixelColor(i, col);
+      stripSetPixel(i, col);
     }
-    strip.show();
+    stripShowAll();
     delay(400);
   }
 
@@ -2876,7 +2903,7 @@ void handleDashboardStatus() {
   json += ",\"greenLed\":{\"pin\":" + String(GREEN_LED_PIN) + ",\"state\":" + String(digitalRead(GREEN_LED_PIN) == HIGH ? "true" : "false") + "}";
   json += ",\"redLed\":{\"pin\":" + String(RED_LED_PIN) + ",\"state\":" + String(digitalRead(RED_LED_PIN) == HIGH ? "true" : "false") + "}";
   json += ",\"buzzer\":{\"pin\":" + String(BUZZER_PIN) + ",\"state\":" + String(digitalRead(BUZZER_PIN) == HIGH ? "true" : "false") + "}";
-  json += ",\"strip\":{\"pin\":" + String(LED_STRIP_PIN) + ",\"numLeds\":" + String(NUM_LEDS) + ",\"brightness\":" + String(LED_STRIP_BRIGHTNESS) + ",\"activeZone\":" + String(activeLedZone) + "}";
+  json += ",\"strip\":{\"pin\":" + String(LED_STRIP_R1_PIN) + ",\"pinR2\":" + String(LED_STRIP_R2_PIN) + ",\"numLeds\":" + String(NUM_LEDS) + ",\"brightness\":" + String(LED_STRIP_BRIGHTNESS) + ",\"activeZone\":" + String(activeLedZone) + "}";
   json += ",\"switches\":[";
   std::vector<LimitSwitchSlot> swSnap;
   portENTER_CRITICAL(&limitSwMux);
@@ -5885,29 +5912,31 @@ void runHardwareDiagnostics() {
 
   logSuccess(F("Buzzer and Dual-LED hardware diagnostic test passed"));
 
-  // 3b. Initialize WS2812B 30-LED Strip & Run Quick Startup Sweep
-  Serial.print(F("[BOOT]     Initializing WS2812B LED Strip (GPIO "));
-  Serial.print(LED_STRIP_PIN);
-  Serial.print(F(", "));
-  Serial.print(NUM_LEDS);
-  Serial.print(F(" LEDs, Brightness "));
+  // 3b. Initialize Dual Independent WS2812B 15-LED Strips (Rack 1 & Rack 2) & Run Quick Startup Sweep
+  Serial.print(F("[BOOT]     Initializing WS2812B LED Strips (R1=GPIO "));
+  Serial.print(LED_STRIP_R1_PIN);
+  Serial.print(F(" [15 LEDs], R2=GPIO "));
+  Serial.print(LED_STRIP_R2_PIN);
+  Serial.print(F(" [15 LEDs], Brightness "));
   Serial.print(LED_STRIP_BRIGHTNESS);
   Serial.println(F("/255)..."));
 
-  strip.begin();
-  strip.setBrightness(255); // Full 8-bit resolution; bright colors capped in stripColor() to LED_STRIP_BRIGHTNESS
+  stripR1.begin();
+  stripR1.setBrightness(255); // Full 8-bit resolution; bright colors capped in stripColor() to LED_STRIP_BRIGHTNESS
+  stripR2.begin();
+  stripR2.setBrightness(255);
   clearLedStrip();
 
-  // Quick non-glaring startup sweep across all 30 LEDs
+  // Quick non-glaring startup sweep across Rack 1 (0..14) then Rack 2 (15..29)
   uint32_t sweepColor = stripColor(0, 200, 120);
   for (uint16_t i = 0; i < NUM_LEDS; i++) {
-    strip.clear();
-    strip.setPixelColor(i, sweepColor);
-    strip.show();
+    stripClearBuffers();
+    stripSetPixel(i, sweepColor);
+    stripShowAll();
     delay(12);
   }
   clearLedStrip();
-  logSuccess(F("WS2812B 30-LED strip startup sweep complete (strip cleared)"));
+  logSuccess(F("Dual WS2812B 15-LED strip startup sweep complete (strips cleared)"));
 
   // 3c. Initialize Book-Presence Limit Switches (6 slots = 12 series lever switches, INPUT_PULLUP) & Map ROM Books
   initLimitSwitches();
